@@ -16,10 +16,11 @@ Third-party artifacts the image needs but cannot fetch reliably at build time.
   experimental builds, which would break the build at a random future date. The
   Containerfile verifies this exact digest, so a swapped file fails the build.
 - Licence: Apache-2.0. The Debian packaging copyright is in `adb.copyright`.
-- Not covered by the image SBOM: nothing. The build repackages this client as the
-  dpkg package `adb35` (version 35.0.2-1~exp7) so the package database and the
-  generated SBOM report the binary that actually runs, alongside the packaged
-  `adb` 1:34.0.5 that supplies its shared libraries.
+- CVE coverage: the package records `Source: android-platform-tools (35.0.2-1~exp7)`
+  and `Provides: adb, android-tools-adb`, and it declares the libraries it links
+  against as `Depends`, so Debian CVE tooling and the generated SBOM key on the
+  same source names as the packaged client and the library dependencies stay
+  installed. Upstream platform-tools advisories are still not tracked here.
 
 ## What the Containerfile does with it
 

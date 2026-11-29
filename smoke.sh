@@ -31,7 +31,6 @@ case "$pairout" in
   *"usage: adb pair"*) ;;
   *) echo "adb pair unavailable: $pairout"; exit 1 ;;
 esac
-timeout 15 adb kill-server >/dev/null 2>&1 || true
 
 python3 -c "import fitz, cairosvg"
 python3 -c "from PIL import ImageGrab"

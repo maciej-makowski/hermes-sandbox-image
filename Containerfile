@@ -49,11 +49,14 @@ RUN --mount=type=bind,source=vendor,target=/tmp/vendor \
     mkdir -p /tmp/pkg/DEBIAN /tmp/pkg/usr/local/bin; \
     printf '%s\n' \
       "Package: adb35" \
+      "Source: android-platform-tools (35.0.2-1~exp7)" \
       "Version: 35.0.2-1~exp7" \
       "Architecture: $arch" \
       "Maintainer: hermes-sandbox-image <root@localhost>" \
       "Section: devel" \
       "Priority: optional" \
+      "Provides: adb, android-tools-adb" \
+      "Depends: android-libbase, android-udev-rules, android-libboringssl, android-libcutils, android-liblog, android-libziparchive, libbrotli1, libcap2, liblz4-1, libprotobuf32t64, libstdc++6, libudev1, libusb-1.0-0, libxxhash0, libzstd1, zlib1g" \
       "Description: Android Debug Bridge client 35" \
       " Vendored from the Debian experimental build and repackaged so the" \
       " package database and the generated SBOM report the client that runs." \
