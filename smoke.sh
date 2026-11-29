@@ -18,9 +18,23 @@ case "$ver" in
 esac
 pkgver=$(dpkg-query -W -f='${Version}' adb35 2>/dev/null || true)
 case "$pkgver" in
-  35.*) ;;
+  1:35.*) ;;
   *) echo "adb35 package version mismatch: '$pkgver'"; exit 1 ;;
 esac
+# The dpkg metadata is what CVE tooling and the SBOM read; guard it so a later
+# edit cannot silently drop the source name or the library dependencies.
+src=$(dpkg-query -W -f='${Source}' adb35 2>/dev/null || true)
+case "$src" in
+  android-platform-tools*) ;;
+  *) echo "adb35 Source field wrong: '$src'"; exit 1 ;;
+esac
+deps=$(dpkg-query -W -f='${Depends}' adb35 2>/dev/null || true)
+for want in android-libbase android-libcutils android-udev-rules; do
+  case "$deps" in
+    *"$want"*) ;;
+    *) echo "adb35 Depends missing $want: '$deps'"; exit 1 ;;
+  esac
+done
 test "$(command -v adb)" = "/usr/local/bin/adb" || { echo "adb resolves to $(command -v adb), not the vendored client"; exit 1; }
 lddout=$(ldd /usr/local/bin/adb 2>&1 || true)
 case "$lddout" in
