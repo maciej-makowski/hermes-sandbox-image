@@ -6,8 +6,16 @@ for t in gh ffmpeg pdftotext sqlite3 pandoc shellcheck age zstd cmake adb \
   command -v "$t" >/dev/null || { echo "missing: $t"; exit 1; }
 done
 
-# adb 34 pairs badly with Android 15+; the image ships 35.
+# adb 34 pairs badly with Android 15+; the image ships 35. The version is a
+# label-level proxy: the pairing fix can only be proven against a real device.
+# Check the vendored client is the one on PATH and that pair exists.
 adb version | grep -q '^Version 35\.' || { echo "adb is not 35.x: $(adb version | head -1)"; exit 1; }
+test "$(command -v adb)" = "/usr/local/bin/adb" || { echo "adb resolves to $(command -v adb), not the vendored 35 build"; exit 1; }
+pairout=$(adb pair 2>&1 || true)
+case "$pairout" in
+  *"usage: adb pair"*) ;;
+  *) echo "adb pair unavailable: $pairout"; exit 1 ;;
+esac
 
 python3 -c "import fitz, cairosvg"
 python3 -c "from PIL import ImageGrab"
