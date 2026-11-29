@@ -11,6 +11,8 @@ in a later transfer.
 ## What it adds
 
 - Debian packages: gh, ffmpeg, poppler-utils, sqlite3, shellcheck, age, zstd, cmake, pandoc.
+- adb 35 from the Debian pool, unpacked over the packaged adb 34 runtime libraries
+  (34 faults when pairing with Android 15+). Pinned by sha256.
 - Python packages: pytest, ruff, mypy, pymupdf, cairosvg.
 - A self-check at `/usr/local/bin/sandbox-selfcheck`.
 
