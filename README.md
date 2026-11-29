@@ -12,8 +12,9 @@ in a later transfer.
 
 - Debian packages: gh, ffmpeg, poppler-utils, sqlite3, shellcheck, age, zstd, cmake, pandoc.
 - adb 35 client vendored in `vendor/` and checked against a pinned sha256, installed
-  as `/usr/local/bin/adb`; the packaged adb 34 (`adb=1:34.0.5-12`) stays for its
-  runtime libraries. Bump the vendored client and the package pin together.
+  as `/usr/local/bin/adb`. The packaged adb 34 is installed only for its runtime
+  libraries and udev rules; its `/usr/bin/adb` is diverted to `/usr/bin/adb.distrib`.
+  See `vendor/README.md`.
 - Python packages: pytest, ruff, mypy, pymupdf, cairosvg.
 - A self-check at `/usr/local/bin/sandbox-selfcheck`.
 

@@ -21,24 +21,30 @@ RUN python3 -m pip install --no-cache-dir \
 # adb (Android Debug Bridge) for phones and TVs over wireless ADB. Debian 13
 # ships adb 34, whose pairing handshake faults against Android 15+ with
 # "protocol fault (couldn't read status message)"; 35 pairs cleanly. The 35
-# client is vendored under vendor/ because Debian's pool can drop the ~exp file
-# at any point, and it is checked against a pinned sha256. The packaged 34 stays
-# installed for the runtime libraries it provides and is version-pinned too;
-# bump both together, deliberately.
-COPY vendor/adb_35.0.2-1~exp7_arm64.deb /tmp/adb35.deb
-RUN set -eux; \
+# client is vendored under vendor/ (Debian can drop the ~exp file at any point)
+# and checked against a pinned sha256.
+#
+# The packaged 34 is installed only for its runtime libraries and udev rules; its
+# /usr/bin/adb is diverted so the vendored client is the only reachable one. The
+# 34 package is deliberately NOT version-pinned: Debian stable updates replace the
+# exact version, which would break the unattended build. Drift is caught
+# functionally instead, by the ldd check below and by the self-check.
+RUN --mount=type=bind,source=vendor,target=/tmp/vendor \
+    set -eux; \
     arch="$(dpkg --print-architecture)"; \
     case "$arch" in \
       arm64) sum=676d5943a0d962e3111dc175c589706fb33c3a28f98f30a3e7ce54894dc7bac3 ;; \
       *) echo "no vendored adb client for $arch" >&2; exit 1 ;; \
     esac; \
-    echo "$sum  /tmp/adb35.deb" | sha256sum -c -; \
+    deb="/tmp/vendor/adb_35.0.2-1~exp7_${arch}.deb"; \
+    echo "$sum  $deb" | sha256sum -c -; \
     apt-get update; \
-    apt-get install -y --no-install-recommends "adb=1:34.0.5-12"; \
-    dpkg -x /tmp/adb35.deb /tmp/adb35; \
+    apt-get install -y --no-install-recommends adb; \
+    dpkg -x "$deb" /tmp/adb35; \
     install -m 0755 /tmp/adb35/usr/lib/android-sdk/platform-tools/adb /usr/local/bin/adb; \
-    rm -f /usr/bin/adb; \
-    rm -rf /tmp/adb35 /tmp/adb35.deb /var/lib/apt/lists/*; \
+    dpkg-divert --local --rename --divert /usr/bin/adb.distrib --add /usr/bin/adb; \
+    ! ldd /usr/local/bin/adb | grep -q "not found"; \
+    rm -rf /tmp/adb35 /var/lib/apt/lists/*; \
     adb version
 
 COPY smoke.sh /usr/local/bin/sandbox-selfcheck

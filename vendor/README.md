@@ -1,0 +1,28 @@
+# vendor/
+
+Third-party artifacts the image needs but cannot fetch reliably at build time.
+
+## adb_35.0.2-1~exp7_arm64.deb
+
+- What: the Android Debug Bridge client from Debian's experimental suite.
+- Why: Debian 13 (trixie) ships adb 34, whose wireless-debugging pairing handshake
+  faults against Android 15 and newer with
+  `protocol fault (couldn't read status message)`. Pairing an Android 17 device
+  fails on 34 and succeeds on 35.
+- Source: `https://deb.debian.org/debian/pool/main/a/android-platform-tools/adb_35.0.2-1~exp7_arm64.deb`
+- Retrieved: 2026-11-29
+- sha256: `676d5943a0d962e3111dc175c589706fb33c3a28f98f30a3e7ce54894dc7bac3`
+- Vendored rather than fetched: Debian's pool garbage-collects superseded
+  experimental builds, which would break the build at a random future date. The
+  Containerfile verifies this exact digest, so a swapped file fails the build.
+- Licence: Apache-2.0. The Debian packaging copyright is in `adb.copyright`.
+- Not covered by the image SBOM: the scanner reports the packaged `adb` 1:34.0.5
+  (installed for its runtime libraries), while the binary actually executed is
+  this 35.0.2 client at `/usr/local/bin/adb`. A CVE check of the image therefore
+  does not cover the encoded client; check upstream platform-tools advisories too.
+
+## What the Containerfile does with it
+
+Extracts only `usr/lib/android-sdk/platform-tools/adb`, installs it as
+`/usr/local/bin/adb`, and diverts the packaged `/usr/bin/adb` to
+`/usr/bin/adb.distrib` so the vendored client is the one that resolves.

@@ -8,9 +8,15 @@ done
 
 # adb 34 pairs badly with Android 15+; the image ships 35. The version is a
 # label-level proxy: the pairing fix can only be proven against a real device.
-# Check the vendored client is the one on PATH and that pair exists.
-adb version | grep -q '^Version 35\.' || { echo "adb is not 35.x: $(adb version | head -1)"; exit 1; }
+# Check the vendored client is the one on PATH, that it resolves its libraries,
+# and that the pair verb exists.
+ver=$(adb version | sed -n 's/^Version //p')
+case "$ver" in
+  35.*) ;;
+  *) echo "adb is not 35.x: $ver"; exit 1 ;;
+esac
 test "$(command -v adb)" = "/usr/local/bin/adb" || { echo "adb resolves to $(command -v adb), not the vendored 35 build"; exit 1; }
+if ldd /usr/local/bin/adb | grep -q "not found"; then echo "adb has unresolved shared libraries"; exit 1; fi
 pairout=$(adb pair 2>&1 || true)
 case "$pairout" in
   *"usage: adb pair"*) ;;
