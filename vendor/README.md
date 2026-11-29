@@ -16,13 +16,19 @@ Third-party artifacts the image needs but cannot fetch reliably at build time.
   experimental builds, which would break the build at a random future date. The
   Containerfile verifies this exact digest, so a swapped file fails the build.
 - Licence: Apache-2.0. The Debian packaging copyright is in `adb.copyright`.
-- Not covered by the image SBOM: the scanner reports the packaged `adb` 1:34.0.5
-  (installed for its runtime libraries), while the binary actually executed is
-  this 35.0.2 client at `/usr/local/bin/adb`. A CVE check of the image therefore
-  does not cover the encoded client; check upstream platform-tools advisories too.
+- Not covered by the image SBOM: nothing. The build repackages this client as the
+  dpkg package `adb35` (version 35.0.2-1~exp7) so the package database and the
+  generated SBOM report the binary that actually runs, alongside the packaged
+  `adb` 1:34.0.5 that supplies its shared libraries.
 
 ## What the Containerfile does with it
 
-Extracts only `usr/lib/android-sdk/platform-tools/adb`, installs it as
-`/usr/local/bin/adb`, and diverts the packaged `/usr/bin/adb` to
+Extracts `usr/lib/android-sdk/platform-tools/adb`, repackages it as `adb35`
+installing `/usr/local/bin/adb`, and diverts the packaged `/usr/bin/adb` to
 `/usr/bin/adb.distrib` so the vendored client is the one that resolves.
+
+This is an arm64-only build input: the base image and CI target are arm64, and the
+Containerfile fails the build on any other architecture before doing work. The
+`.deb` is kept in plain git rather than Git LFS because it is a single 346 KB file
+and the build must be self-contained; substitution is prevented by the sha256
+assert in the Containerfile, not by the transport.
