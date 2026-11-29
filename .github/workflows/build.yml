@@ -2,10 +2,10 @@ name: sandbox image
 
 on:
   pull_request:
-    paths: [Containerfile, smoke.sh, .github/workflows/build.yml]
+    paths: [Containerfile, smoke.sh, vendor/**, .github/workflows/build.yml]
   push:
     branches: [main]
-    paths: [Containerfile, smoke.sh, .github/workflows/build.yml]
+    paths: [Containerfile, smoke.sh, vendor/**, .github/workflows/build.yml]
   schedule:
     - cron: '47 3 * * *'
   workflow_dispatch:
