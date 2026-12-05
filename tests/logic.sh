@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Drive every branch of the updater with stub `hermes`, `podman` and `systemctl`
-# on PATH. No container, no network, no host state is touched: HOME points at a
-# throwaway directory. This is what CI can prove; tests/hooks.sh proves the same
+# Drive the updater through every result it can produce, with stub `hermes`,
+# `podman`, `systemctl` and `curl` on PATH. No container, no network and no host
+# state: HOME points at a throwaway directory. tests/hooks.sh proves the same
 # branches on the box against the real tools.
 set -Eeuo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 target="$here/hermes-sandbox-update.sh"
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'if [ -n "${KEEP_WORK:-}" ]; then echo "work=$work"; else rm -rf "$work"; fi' EXIT
 
 pass=0
 fail=0
@@ -27,39 +27,63 @@ assert_state() { # assert_state label 'python expression over d'
     no "$1"
   fi
 }
+assert_status_field() { # assert_status_field label field
+  if python3 -c "import json,sys;d=json.load(open('$STATUS_FILE'));sys.exit(0 if d.get('$2') else 1)" 2>/dev/null; then
+    ok "$1"
+  else
+    no "$1"
+  fi
+}
 
 mkdir -p "$work/bin" "$work/home/.hermes"
-printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=stub\n' >"$work/home/.hermes/.env"
+ENV_FILE="$work/home/.hermes/.env"
+printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=stub-token\n' >"$ENV_FILE"
 
-cat >"$work/bin/hermes" <<'STUB'
+# Stub: consumes the bearer config on stdin like curl does.
+cat >"$work/bin/curl" <<'STUB'
 #!/usr/bin/env bash
-case "$*" in
-  "config get terminal.docker_image")
-    echo "  Command helper: applied 8 secrets"
-    cat "$HOME/pin"
-    ;;
-  "config set terminal.docker_image "*)
-    val=${4}
-    printf '%s\n' "$val" >"$HOME/pin"
-    ;;
-  *) echo "unexpected hermes call: $*" >&2; exit 9 ;;
+all=$*
+cat >/dev/null 2>&1 || true
+case "$all" in
+  *ghcr.io/token*) echo '{"token":"anon"}' ;;
+  *hub.docker.com*) cat "$STUB_UPSTREAM_FILE" ;;
+  *dispatches*) echo '{}' ;;
+  *actions/runs*) cat "$STUB_RUNS_FILE" ;;
+  *) echo "unexpected curl call: $all" >&2; exit 9 ;;
 esac
 STUB
 
 cat >"$work/bin/podman" <<'STUB'
 #!/usr/bin/env bash
+seq_next() { # seq_next 'a|b|c' counter-file
+  local list=$1 file=$2 n count item
+  n=$(cat "$file" 2>/dev/null || echo 0)
+  n=$((n + 1))
+  echo "$n" >"$file"
+  count=$(printf '%s' "$list" | awk -F'|' '{print NF}')
+  if [ "$n" -le "$count" ]; then
+    item=$(printf '%s' "$list" | cut -d'|' -f"$n")
+  else
+    item=$(printf '%s' "$list" | awk -F'|' '{print $NF}')
+  fi
+  printf '%s' "$item"
+}
 cmd=$1
 shift
 case "$cmd" in
-  pull) exit 0 ;;
+  pull)
+    if [ "${STUB_PULL_FAIL:-0}" = 1 ]; then exit 125; fi
+    exit 0
+    ;;
   run) echo cid123 ;;
   rm) exit 0 ;;
   exec) exit "${STUB_SELFCHECK:-0}" ;;
   image)
+    if [ "${STUB_INSPECT_FAIL:-0}" = 1 ]; then exit 125; fi
     case "$*" in
-      *base.digest*) echo "${STUB_BASE_DIGEST}" ;;
-      *'{{.Digest}}'*) echo "${STUB_DIGEST}" ;;
-      *'{{.Id}}'*) echo "${STUB_ID}" ;;
+      *base.digest*) seq_next "${STUB_BASE_SEQ:-sha256:upstream}" "$HOME/base_n" ;;
+      *'{{.Digest}}'*) seq_next "${STUB_DIGEST_SEQ:-sha256:aaaa}" "$HOME/digest_n" ;;
+      *'{{.Id}}'*) echo sha256:imageid ;;
       *) echo "unexpected podman image call: $*" >&2; exit 9 ;;
     esac
     ;;
@@ -67,35 +91,51 @@ case "$cmd" in
 esac
 STUB
 
-cat >"$work/bin/systemctl" <<'STUB'
+cat >"$work/bin/hermes" <<'STUB'
 #!/usr/bin/env bash
-# usage: systemctl --user is-active --quiet UNIT | systemctl --user restart UNIT
-case "$2" in
-  is-active)
-    [ "${STUB_GATEWAY_ACTIVE:-1}" = 1 ] && exit 0 || exit 3
+case "$*" in
+  "config get terminal.docker_image")
+    if [ "${STUB_PIN_EMPTY:-0}" = 1 ]; then exit 0; fi
+    echo "  Command helper: applied 8 secrets"
+    cat "$HOME/pin"
     ;;
-  restart) exit 0 ;;
-  *) echo "unexpected systemctl call: $*" >&2; exit 9 ;;
+  "config set terminal.docker_image "*)
+    if [ "${STUB_SET_FAIL:-0}" = 1 ] && [ ! -f "$HOME/set_failed" ]; then
+      touch "$HOME/set_failed"
+      echo "config set refused" >&2
+      exit 1
+    fi
+    printf '%s\n' "${4}" >"$HOME/pin"
+    ;;
+  *) echo "unexpected hermes call: $*" >&2; exit 9 ;;
 esac
 STUB
 
-cat >"$work/bin/curl" <<'STUB'
+cat >"$work/bin/systemctl" <<'STUB'
 #!/usr/bin/env bash
-all=$*
-case "$all" in
-  *hub.docker.com*)
-    cat "$STUB_UPSTREAM_FILE"
+# systemctl --user is-active --quiet UNIT | systemctl --user restart UNIT
+verb=$2
+case "$verb" in
+  is-active) unit=$4 ;;
+  restart) unit=$3 ;;
+  *) echo "unexpected systemctl verb: $verb" >&2; exit 9 ;;
+esac
+[ "$unit" = "hermes-gateway" ] || { echo "unexpected unit: $unit" >&2; exit 9; }
+case "$verb" in
+  is-active)
+    n=$(cat "$HOME/active_n" 2>/dev/null || echo 0)
+    n=$((n + 1))
+    echo "$n" >"$HOME/active_n"
+    seq="${STUB_GATEWAY_SEQ:-ok}"
+    count=$(printf '%s' "$seq" | awk -F'|' '{print NF}')
+    if [ "$n" -le "$count" ]; then
+      item=$(printf '%s' "$seq" | cut -d'|' -f"$n")
+    else
+      item=$(printf '%s' "$seq" | awk -F'|' '{print $NF}')
+    fi
+    [ "$item" = ok ] && exit 0 || exit 3
     ;;
-  *dispatches*)
-    echo '{}'
-    ;;
-  *actions/runs*)
-    cat "$STUB_RUNS_FILE"
-    ;;
-  *)
-    echo "unexpected curl call: $all" >&2
-    exit 9
-    ;;
+  restart) exit 0 ;;
 esac
 STUB
 
@@ -106,77 +146,174 @@ printf '{"images":[{"architecture":"arm64","digest":"sha256:upstream"},{"archite
 printf '{"workflow_runs":[{"status":"completed","conclusion":"success","created_at":"2999-01-01T00:00:00Z"}]}\n' \
   >"$work/runs.json"
 
-status_of() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("result",""))' "$1" 2>/dev/null || echo missing; }
+STATUS_FILE="$work/home/.hermes/sandbox-image.status"
+STATE_FILE="$work/home/.hermes/sandbox-image.state"
+status_of() {
+  python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("result",""))' "$1" 2>/dev/null || echo missing
+}
+current_pin() { cat "$work/home/pin"; }
 
 run() { # run <pin> [env assignments...]
   local pin=$1
   shift
   printf '%s\n' "$pin" >"$work/home/pin"
-  if [ "${KEEP_STATE:-0}" = 0 ]; then
-    rm -f "$work/home/.hermes/sandbox-image.state"
-  fi
-  rm -f "$work/home/.hermes/sandbox-image.status"
+  if [ "${KEEP_STATE:-0}" = 0 ]; then rm -f "$STATE_FILE"; fi
+  rm -f "$STATUS_FILE" "$work/home/active_n" "$work/home/base_n" "$work/home/digest_n" "$work/home/set_failed"
   env -i HOME="$work/home" PATH="$work/bin:/usr/bin:/bin" \
     STUB_UPSTREAM_FILE="$work/upstream.json" STUB_RUNS_FILE="$work/runs.json" \
-    STUB_DIGEST="sha256:aaaa" STUB_ID="sha256:id" STUB_BASE_DIGEST="sha256:upstream" \
-    STUB_SELFCHECK=0 STUB_GATEWAY_ACTIVE=1 WAIT_SECONDS=2 \
+    STUB_DIGEST_SEQ="sha256:aaaa" STUB_BASE_SEQ="sha256:upstream" \
+    STUB_SELFCHECK=0 STUB_GATEWAY_SEQ="ok" WAIT_SECONDS=2 PULL_BACKOFF=0 PULL_TIMEOUT=5 \
     "$@" "$target" >/dev/null 2>&1
-  echo $? >"$work/last_rc"
+  local rc=$?
+  echo "$rc" >"$work/last_rc"
+  return "$rc"
 }
 rc() { cat "$work/last_rc"; }
 
 PIN_A="ghcr.io/maciej-makowski/hermes-sandbox@sha256:aaaa"
+NEW_PIN="ghcr.io/maciej-makowski/hermes-sandbox@sha256:bbbb"
 
-# 1. latest already pinned: noop, pin untouched
-if run "$PIN_A" STUB_DIGEST="sha256:aaaa" STUB_BASE_DIGEST="sha256:upstream" \
-  STUB_SELFCHECK=0 STUB_GATEWAY_ACTIVE=1; then
-  ok "noop run exited 0"
-else
-  no "noop run exited $(rc)"
-fi
-assert_eq "noop status" noop "$(status_of "$work/home/.hermes/sandbox-image.status")"
-assert_eq "noop leaves the pin" "$PIN_A" "$(cat "$work/home/pin")"
+# 1. the published digest is already the pin: noop, nothing touched
+if run "$PIN_A"; then ok "noop run exited 0"; else no "noop run exited $(rc)"; fi
+assert_eq "noop status" noop "$(status_of "$STATUS_FILE")"
+assert_eq "noop leaves the pin" "$PIN_A" "$(current_pin)"
 
-# 2. new digest, self-check passes, gateway comes back: updated
-run "$PIN_A" STUB_DIGEST="sha256:bbbb" STUB_BASE_DIGEST="sha256:upstream" \
-  STUB_SELFCHECK=0 STUB_GATEWAY_ACTIVE=1 || true
-assert_eq "updated status" updated "$(status_of "$work/home/.hermes/sandbox-image.status")"
-assert_eq "updated pins the new digest" \
-  "ghcr.io/maciej-makowski/hermes-sandbox@sha256:bbbb" "$(cat "$work/home/pin")"
+# 2. a new digest, self-check passes, gateway comes back: updated
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb"; then ok "update run exited 0"; else no "update run exited $(rc)"; fi
+assert_eq "updated status" updated "$(status_of "$STATUS_FILE")"
+assert_eq "updated pins the new digest" "$NEW_PIN" "$(current_pin)"
 assert_state "state keeps the previous pin" 'd["previous"].endswith("sha256:aaaa")'
 
-# 3. self-check fails: no switch, failed status
-run "$PIN_A" STUB_DIGEST="sha256:bbbb" STUB_BASE_DIGEST="sha256:upstream" \
-  STUB_SELFCHECK=1 STUB_GATEWAY_ACTIVE=1 || true
-assert_eq "self-check failure status" failed "$(status_of "$work/home/.hermes/sandbox-image.status")"
-assert_eq "self-check failure leaves the pin" "$PIN_A" "$(cat "$work/home/pin")"
+# 3. the self-check fails: no switch, failed status
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_SELFCHECK=1; then
+  no "self-check failure exited 0"
+else
+  ok "self-check failure exited non-zero"
+fi
+assert_eq "self-check failure status" failed "$(status_of "$STATUS_FILE")"
+assert_eq "self-check failure leaves the pin" "$PIN_A" "$(current_pin)"
 
-# 4. gateway does not come back: rollback to the previous pin, failed status
-run "$PIN_A" STUB_DIGEST="sha256:bbbb" STUB_BASE_DIGEST="sha256:upstream" \
-  STUB_SELFCHECK=0 STUB_GATEWAY_ACTIVE=0 || true
-assert_eq "rollback status" failed "$(status_of "$work/home/.hermes/sandbox-image.status")"
-assert_eq "rollback restores the pin" "$PIN_A" "$(cat "$work/home/pin")"
+# 4. the gateway comes back on the second restart: rolled-back, pin restored
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_GATEWAY_SEQ="fail|ok"; then
+  no "rollback run exited 0"
+else
+  ok "rollback run exited non-zero"
+fi
+assert_eq "rollback status" rolled-back "$(status_of "$STATUS_FILE")"
+assert_eq "rollback restores the pin" "$PIN_A" "$(current_pin)"
 assert_state "rollback records the failed digest" 'd.get("failed")'
 
-# 5. the recorded failure is quarantined on the next run
-run "$PIN_A" STUB_DIGEST="sha256:bbbb" STUB_BASE_DIGEST="sha256:upstream" \
-  STUB_SELFCHECK=0 STUB_GATEWAY_ACTIVE=0 || true
-KEEP_STATE=1 run "$PIN_A" STUB_DIGEST="sha256:bbbb" STUB_BASE_DIGEST="sha256:upstream" \
-  STUB_SELFCHECK=0 STUB_GATEWAY_ACTIVE=1 || true
-assert_eq "quarantine status" quarantined "$(status_of "$work/home/.hermes/sandbox-image.status")"
-assert_eq "quarantine leaves the pin" "$PIN_A" "$(cat "$work/home/pin")"
+# 5. the gateway never comes back: failed, pin restored
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_GATEWAY_SEQ="fail"; then
+  no "double failure exited 0"
+else
+  ok "double failure exited non-zero"
+fi
+assert_eq "double failure status" failed "$(status_of "$STATUS_FILE")"
+assert_eq "double failure restores the pin" "$PIN_A" "$(current_pin)"
 
-# 6. TEST_REF stops before the switch even when everything else is healthy
-run "$PIN_A" TEST_REF="localhost/broken:latest" STUB_DIGEST="sha256:bbbb" \
-  STUB_SELFCHECK=0 STUB_GATEWAY_ACTIVE=1 || true
-assert_eq "TEST_REF status" self-check-ok "$(status_of "$work/home/.hermes/sandbox-image.status")"
-assert_eq "TEST_REF leaves the pin" "$PIN_A" "$(cat "$work/home/pin")"
+# 6. the recorded failure is quarantined on the next run
+run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_GATEWAY_SEQ="fail" || true
+KEEP_STATE=1 run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" || true
+assert_eq "quarantine status" quarantined "$(status_of "$STATUS_FILE")"
+assert_eq "quarantine leaves the pin" "$PIN_A" "$(current_pin)"
 
-# 7. FORCE_REF skips the noop gate, so the switch and rollback both run
-run "$PIN_A" FORCE_REF="localhost/copy:latest" STUB_DIGEST="sha256:aaaa" \
-  STUB_SELFCHECK=0 STUB_GATEWAY_ACTIVE=0 || true
-assert_eq "FORCE_REF still switches" "$PIN_A" "$(cat "$work/home/pin")"
+# 7. an expired quarantine is retried instead of skipped
+python3 - "$STATE_FILE" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["at"] = "2020-01-01T00:00:00Z"
+json.dump(d, open(sys.argv[1], "w"))
+PY
+KEEP_STATE=1 run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" QUARANTINE_DAYS=7 || true
+assert_eq "expired quarantine retries" updated "$(status_of "$STATUS_FILE")"
+
+# 8. a state record naming the active pin does not block the next run
+python3 - "$STATE_FILE" "$PIN_A" <<'PY'
+import json, sys
+json.dump({"active": sys.argv[2], "previous": "", "failed": sys.argv[2],
+           "at": "2999-01-01T00:00:00Z"}, open(sys.argv[1], "w"))
+PY
+KEEP_STATE=1 run "$PIN_A" STUB_DIGEST_SEQ="sha256:aaaa" || true
+assert_eq "active digest is not quarantined" noop "$(status_of "$STATUS_FILE")"
+
+# 9. TEST_REF stops before the switch even with a healthy gateway
+run "$PIN_A" TEST_REF="localhost/broken:latest" STUB_DIGEST_SEQ="sha256:bbbb" || true
+assert_eq "TEST_REF status" self-check-ok "$(status_of "$STATUS_FILE")"
+assert_eq "TEST_REF leaves the pin" "$PIN_A" "$(current_pin)"
+
+# 10. FORCE_REF skips the noop gate, so the switch and the rollback both run
+run "$PIN_A" FORCE_REF="localhost/copy:latest" STUB_DIGEST_SEQ="sha256:aaaa" \
+  STUB_GATEWAY_SEQ="fail" || true
+assert_eq "FORCE_REF restores the pin" "$PIN_A" "$(current_pin)"
 assert_state "FORCE_REF rollback recorded" 'd.get("failed")'
+
+# 11. an unreadable digest is a hard failure, never a pin ending in @
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_INSPECT_FAIL=1; then
+  no "inspect failure exited 0"
+else
+  ok "inspect failure exited non-zero"
+fi
+assert_eq "inspect failure status" failed "$(status_of "$STATUS_FILE")"
+assert_eq "inspect failure leaves the pin" "$PIN_A" "$(current_pin)"
+
+# 12. an empty pin from the CLI is a hard failure
+if run "$PIN_A" STUB_PIN_EMPTY=1; then no "empty pin exited 0"; else ok "empty pin exited non-zero"; fi
+assert_eq "empty pin status" failed "$(status_of "$STATUS_FILE")"
+
+# 13. a config set that fails after the switch rolls back to the previous pin
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_SET_FAIL=1; then
+  no "config set failure exited 0"
+else
+  ok "config set failure exited non-zero"
+fi
+assert_eq "config set failure leaves the pin" "$PIN_A" "$(current_pin)"
+assert_status_field "config set failure status names the active image" active
+
+# 14. a failing pull fails the run after the retry loop
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_PULL_FAIL=1; then
+  no "pull failure exited 0"
+else
+  ok "pull failure exited non-zero"
+fi
+assert_eq "pull failure status" failed "$(status_of "$STATUS_FILE")"
+assert_eq "pull failure leaves the pin" "$PIN_A" "$(current_pin)"
+
+# 15. a stale label dispatches the build, polls, pulls again and pins
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream"; then
+  ok "dispatch run exited 0"
+else
+  no "dispatch run exited $(rc)"
+fi
+assert_eq "dispatch run pins the new digest" "$NEW_PIN" "$(current_pin)"
+
+# 16. a missing dispatch token is reported, not silently skipped
+printf 'OTHER=1\n' >"$ENV_FILE"
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream"; then
+  no "missing token exited 0"
+else
+  ok "missing token exited non-zero"
+fi
+assert_eq "missing token status" failed "$(status_of "$STATUS_FILE")"
+printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=stub-token\n' >"$ENV_FILE"
+
+# 17. SIGTERM mid-poll rolls the pin back and writes a status
+printf '%s\n' "$PIN_A" >"$work/home/pin"
+rm -f "$STATE_FILE" "$STATUS_FILE" "$work/home/active_n"
+env -i HOME="$work/home" PATH="$work/bin:/usr/bin:/bin" \
+  STUB_UPSTREAM_FILE="$work/upstream.json" STUB_RUNS_FILE="$work/runs.json" \
+  STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:upstream" \
+  STUB_SELFCHECK=0 STUB_GATEWAY_SEQ="fail" WAIT_SECONDS=1000 PULL_BACKOFF=0 \
+  "$target" >/dev/null 2>&1 &
+pid=$!
+for _ in $(seq 1 200); do
+  [ -s "$STATE_FILE" ] && break
+  sleep 0.1
+done
+kill -TERM "$pid" 2>/dev/null || true
+wait "$pid" 2>/dev/null || true
+assert_eq "SIGTERM restores the pin" "$PIN_A" "$(current_pin)"
+assert_eq "SIGTERM status" failed "$(status_of "$STATUS_FILE")"
 
 echo "== $pass passed, $fail failed"
 [ "$fail" = 0 ]

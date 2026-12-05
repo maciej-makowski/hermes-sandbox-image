@@ -1,8 +1,9 @@
 # The updater on rpi5-0
 
 Contract for `hermes-sandbox-update.sh`, its two user units and the hook harness.
-Implements phase 2 of `hermes-designs/ADOPTED/hermes-sandbox-image-pipeline-design-final.md`
-(sections 3.7, 3.8, 3.9 and 5).
+Implements phase 2 of
+`hermes-designs/hermes-sandbox-image-pipeline-design-final.md` (sections 3.7,
+3.8, 3.9, 5 and the rollout table).
 
 ## Files
 
@@ -11,43 +12,60 @@ Implements phase 2 of `hermes-designs/ADOPTED/hermes-sandbox-image-pipeline-desi
 | `hermes-sandbox-update.sh` | `~/bin/hermes-sandbox-update.sh` | 0755 |
 | `hermes-sandbox-update.service` | `~/.config/systemd/user/` | 0644 |
 | `hermes-sandbox-update.timer` | `~/.config/systemd/user/` | 0644 |
-| `tests/hooks.sh` | not installed; runs from the checkout | 0755 |
+| `tests/hooks.sh`, `tests/logic.sh` | not installed; run from the checkout | 0755 |
 
 Runtime state, all under `~/.hermes/`:
 
 | Path | Contents |
 |---|---|
 | `sandbox-image.state` | `{"active","previous","failed","at"}`; full image references, `at` is the write time |
-| `sandbox-image.status` | one JSON line per run, `result` plus the fields that apply to it |
-| `sandbox-image.lock` | `flock` target; a second run exits 0 without touching anything |
-| `logs/sandbox-image-update.log` | append-only, both streams |
+| `sandbox-image.status` | one JSON line per run: `result`, `at`, and the fields that apply |
+| `sandbox-image.lock` | `flock` target; a run that cannot take it within 300 s logs `busy` and exits 0 |
+| `logs/sandbox-image-update.log` | append-only, both streams, every run |
 
 ## One run
 
-1. Take the lock and redirect output to the log.
-2. Read the upstream arm64 digest from Docker Hub.
-3. Pull `IMAGE:latest` up to three times, 30 s apart, since the user manager has
-   no `network-online.target`.
-4. Compare `org.opencontainers.image.base.digest` on the pulled image with the
+1. Take the lock (up to 300 s) and redirect output to the log.
+2. Locate `hermes` and `podman`; a missing binary is a `failed` status, not a
+   silent exit.
+3. Preflight: ask GHCR for an anonymous pull token for the image. A 401 means the
+   package is missing or private; the run says so and exits instead of retrying
+   three pulls a day.
+4. Read the upstream arm64 digest from Docker Hub.
+5. Pull `IMAGE:latest` with up to three attempts and a 5-minute timeout each.
+6. Compare `org.opencontainers.image.base.digest` on the pulled image with the
    upstream digest. On a mismatch, dispatch `build.yml` with
-   `SANDBOX_IMAGE_DISPATCH_TOKEN` read from `~/.hermes/.env`, poll the dispatch
-   every 30 s for up to 30 minutes, and pull again once the build is green.
-5. Compare the pulled image's digest with the digest in the pin. Equal means
-   `result: noop`.
-6. Skip when the digest is recorded as `failed` in the state file
-   (`result: quarantined`) until `latest` points somewhere else.
-7. Start the image, run `sandbox-selfcheck` inside it as `pn`. A failure exits
-   non-zero with `result: failed` and the pin untouched.
-8. Set `terminal.docker_image` to `IMAGE@<digest>`, write the state, restart
-   `hermes-gateway`.
-9. Poll `systemctl --user is-active`. If the unit is not active within
-   `WAIT_SECONDS` (default 120), put the previous pin back, restart again and
-   poll once more: `rolled-back` when the second restart comes up, `failed`
-   when it does not.
-10. Otherwise `result: updated` with `active` and `previous`.
+   `SANDBOX_IMAGE_DISPATCH_TOKEN` from `~/.hermes/.env`, poll every 30 s for up to
+   20 minutes for the **newest** dispatched run, then pull again with retries and
+   re-read the label. A build that finishes but does not move the label is a
+   failure, not a silent no-op.
+7. Read the digest podman recorded for `latest`; an empty or malformed digest is a
+   hard failure, never a pin ending in `@`.
+8. Compare with the pin. Equal means `result: noop`.
+9. Skip when the digest is the recorded `failed` one and that record is younger
+   than `QUARANTINE_DAYS` (default 7): `result: quarantined`. An expired record is
+   retried. A digest that equals the active pin is never quarantined.
+10. Start the image, run `sandbox-selfcheck` inside it as `pn`. A failure exits
+    non-zero with `result: failed` and the pin untouched.
+11. Set `terminal.docker_image` to `IMAGE@<digest>`, write the state, restart
+    `hermes-gateway`.
+12. Poll `systemctl --user is-active`. Not active within `WAIT_SECONDS` (default
+    120) puts the previous pin back, restarts again and polls once more:
+    `rolled-back` if the second restart comes up, `failed` if it does not.
+13. Otherwise `result: updated` with `active` and `previous`.
 
 The self-check runs before the config change, so an image that fails it never
 reaches the gateway.
+
+### Interruptions and errors
+
+- `SIGTERM`/`SIGINT` (a `systemctl stop`, a shutdown mid-run) revert to the
+  previous pin, restart the gateway, remove the self-check container and write
+  `result: failed` with `reason: interrupted`.
+- Any error after the switch (an ERR-trap case) reverts the same way and writes
+  `result: failed` with the `active` image named.
+- The EXIT path removes the self-check container and, if a switch is still
+  outstanding, reverts it.
 
 ## Status values
 
@@ -55,9 +73,9 @@ reaches the gateway.
 |---|---|---|
 | `noop` | `active` | The pin already is the published image |
 | `updated` | `active`, `previous` | Switched and the gateway came back |
-| `rolled-back` | `active`, `failed` | Switched, gateway did not come up, previous pin restored |
-| `failed` | `active`, `failed`, or just `at` from the ERR trap | No switch, or the rollback also failed |
-| `quarantined` | `digest` | This digest failed the gateway check before |
+| `rolled-back` | `active`, `failed` | Switched, gateway did not come up, previous pin restored and running |
+| `failed` | `active`, plus `failed` when a switch happened, `reason` when interrupted | No switch, or a post-switch failure that was reverted |
+| `quarantined` | `digest` | This digest failed the gateway check within `QUARANTINE_DAYS` |
 | `self-check-ok` | `digest` | `TEST_REF` hook: the fixture's self-check passed, no config change |
 
 ## Test hooks
@@ -68,34 +86,55 @@ reaches the gateway.
 | `FORCE_REF` | Use this local image and skip the noop and quarantine gates, so the switch and the rollback can run |
 | `GATEWAY_UNIT` | Unit the restart and the poll use; point it at a unit that never activates to exercise the rollback |
 | `WAIT_SECONDS` | Length of the two poll loops |
+| `PULL_BACKOFF` | Seconds between pull retries (0 in tests) |
+| `PULL_TIMEOUT`, `HTTP_TIMEOUT` | Per-call limits; no network call can hold the lock forever |
+| `QUARANTINE_DAYS` | How long a failed digest is skipped |
+| `SANDBOX_IMAGE_REF`, `SANDBOX_IMAGE_REPO` | Override the image and the repo |
 
-`tests/hooks.sh` builds its fixtures from the locally present image, so it needs
-no network and no dispatch token: a tag of the current image as the good
-fixture, and a one-line build that removes `/usr/local/bin/sandbox-selfcheck`
-as the broken one. It restores the pin and the state file on exit.
+`tests/logic.sh` drives every result with stub `hermes`, `podman`, `systemctl` and
+`curl` on PATH and `HOME` in a temp dir: noop, updated, self-check failure,
+rolled-back, failed, quarantine and its expiry, `TEST_REF`, `FORCE_REF`, an
+unreadable digest, an empty pin, a config set that fails after the switch, a
+failing pull, the dispatch path, a missing token, and `SIGTERM` mid-poll. It runs
+in CI.
 
-`tests/logic.sh` covers the same branches without a container or the box: stub
-`hermes`, `podman`, `systemctl` and `curl` on PATH, `HOME` in a temp dir. It runs
-in CI (`lint`), which is the only automated check a scripts-only change to this
-repo gets.
+`tests/hooks.sh` runs on the box. It builds its fixtures from the locally present
+image (a tag of it, and a one-line build that removes
+`/usr/local/bin/sandbox-selfcheck`), restores the pin and the state file on exit,
+and restarts the gateway after any restore. Its live case (pull, possible
+dispatch, possible gateway restart) is skipped unless `RUN_LIVE=1`.
+
+## Deployment notes
+
+- The timer is a **user** unit. It only fires while the user manager runs, so
+  `loginctl enable-linger hermes` is required on a headless box; `install.sh`
+  reports the current linger state and prints the command when it is off.
+- The service sets `Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin`
+  because the user manager's default path can miss a pipx or user install.
+- `install.sh --check` compares content **and** mode, checks the timer is
+  enabled and the unit loads, and exits non-zero on drift.
 
 ## Recorded deviations from the design doc
 
-- **Pin basis.** The pin is `IMAGE@<digest>` where the digest is the one podman
-  records for the pulled `latest` (the published index digest). The phase-1 pin
-  on the box was the arm64 child manifest of an earlier build
-  (`sha256:c08aece9…`, child of `date-20261130`), so the first run after install
-  sees a different value, switches once and writes the index form. Every run
-  after that compares like for like. Pinning the child manifest instead would
-  need a registry round trip on every run to derive it.
-- **Lock.** Not in the design; a concurrent second run would otherwise race the
-  state file and the pin. `flock -n` makes the second run a silent no-op.
-- **`hermes` and `podman` on PATH.** The design assumes both; the script says so
-  and exits 1 instead of failing inside a pipeline.
-- **Dispatch auth.** `curl --oauth2-bearer` instead of an `Authorization`
-  header, so no bearer literal appears in the script or its output.
-- **Local fixtures have no repo digest**, so `image_digest` falls back to the
-  image ID for the hook runs only.
+1. **Pin basis.** The pin is `IMAGE@<digest>` where the digest is the one podman
+   records for the pulled `latest`. The phase-1 pin on the box is the arm64 child
+   manifest of an earlier build (`sha256:c08aece9…`, child of `date-20261130`),
+   so the first run after install may see a different value and switch once. The
+   run logs `current=` and `new=` so the outcome is visible; `.Digest` and
+   `.RepoDigests` are both readable on the box if the basis ever needs settling.
+2. **Lock.** Not in the design. Without it two runs race the state file and the
+   pin. The wait is bounded and contention is logged.
+3. **`hermes` and `podman` on PATH.** The design assumes both; the script checks
+   both and reports which is missing.
+4. **Dispatch auth.** The bearer travels to curl as a config on stdin, so it is
+   not in `argv`. The `.env` parser accepts `export NAME=`, quotes and CRLF, and
+   separates "missing" from "empty" in the log.
+5. **Image-ID fallback** is allowed only for the hook runs. On the production
+   path an empty repo digest is a failure, because a config ID is not pullable.
+6. **Quarantine expiry.** The design quarantines a failed digest until `latest`
+   moves, which parks updates for as long as the upstream is quiet. The record
+   expires after `QUARANTINE_DAYS` so a transient gateway failure cannot wedge
+   the box for weeks. The state file keeps `active`/`previous` throughout.
 
 ## Limits
 
@@ -113,10 +152,11 @@ cd ~/src/hermes-sandbox-image      # anywhere with the checkout
 systemctl --user list-timers hermes-sandbox-update.timer --no-pager
 systemctl --user start hermes-sandbox-update.service # one attended run
 cat ~/.hermes/sandbox-image.status
-tests/hooks.sh                     # the three hook checks, restores the pin
+tests/hooks.sh                     # the hook checks, pin restored on exit
+RUN_LIVE=1 tests/hooks.sh          # adds the live case: pull, dispatch, restart
 ```
 
 Manual rollback: read `active` and `previous` from `~/.hermes/sandbox-image.state`
 and set `terminal.docker_image` to `previous`, or to `active` when `previous` is
 empty, then restart `hermes-gateway`. Clearing the quarantine means deleting
-`sandbox-image.state` after noting `active`.
+`sandbox-image.state`, which also drops the rollback record: note `active` first.

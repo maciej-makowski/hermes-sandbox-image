@@ -10,8 +10,8 @@
 # hermes-sandbox-update.timer. Contract: docs/updater.md.
 set -Eeuo pipefail
 
-IMAGE="ghcr.io/maciej-makowski/hermes-sandbox"
-REPO="maciej-makowski/hermes-sandbox-image"
+IMAGE="${SANDBOX_IMAGE_REF:-ghcr.io/maciej-makowski/hermes-sandbox}"
+REPO="${SANDBOX_IMAGE_REPO:-maciej-makowski/hermes-sandbox-image}"
 WORKFLOW="build.yml"
 UPSTREAM_API="https://hub.docker.com/v2/repositories/nousresearch/hermes-sandbox/tags/desktop"
 STATE="$HOME/.hermes/sandbox-image.state"
@@ -22,57 +22,164 @@ GATEWAY_UNIT="${GATEWAY_UNIT:-hermes-gateway}"
 TEST_REF="${TEST_REF:-}"
 FORCE_REF="${FORCE_REF:-}"
 WAIT_SECONDS="${WAIT_SECONDS:-120}"
+PULL_TIMEOUT="${PULL_TIMEOUT:-300}"
+PULL_BACKOFF="${PULL_BACKOFF:-30}"
+HTTP_TIMEOUT="${HTTP_TIMEOUT:-60}"
+QUARANTINE_DAYS="${QUARANTINE_DAYS:-7}"
 
 mkdir -p "$(dirname "$LOG")"
 exec 9>"$LOCK"
-flock -n 9 || exit 0
-exec >>"$LOG" 2>&1
-echo "=== $(date -u +%FT%TZ) start"
-
-HERMES=$(command -v hermes || true)
-if [ -z "$HERMES" ]; then
-  echo "hermes CLI not found on PATH"
-  exit 1
+if ! flock -w 300 9; then
+  echo "$(date -u +%FT%TZ) busy: another run holds the lock" >>"$LOG"
+  exit 0
 fi
+exec >>"$LOG" 2>&1
 
-write_status() { printf '%s\n' "$1" >"$STATUS"; }
-write_state() {
-  printf '{"active":"%s","previous":"%s","failed":"%s","at":"%s"}\n' \
-    "$1" "$2" "$3" "$(date -u +%FT%TZ)" >"$STATE"
-}
 now() { date -u +%FT%TZ; }
-trap 'write_status "{\"result\":\"failed\",\"at\":\"$(now)\"}"' ERR
+echo "=== $(now) start"
 
-# The config command may print a helper line before the value; the value is last.
+write_status() { printf '%s\n' "$1" >"$STATUS" || true; }
+
+write_state() { # write_state active previous failed
+  python3 - "$STATE" "$1" "$2" "$3" <<'PY' || true
+import json, sys, datetime
+path, active, previous, failed = sys.argv[1:5]
+json.dump({"active": active, "previous": previous, "failed": failed,
+           "at": datetime.datetime.now(datetime.timezone.utc)
+                 .strftime("%Y-%m-%dT%H:%M:%SZ")}, open(path, "w"))
+PY
+}
+
+state_field() { # state_field name
+  python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2],""))' \
+    "$STATE" "$1" 2>/dev/null || true
+}
+
+read_token() {
+  local raw
+  raw=$(sed -n -E \
+    's/^[[:space:]]*(export[[:space:]]+)?SANDBOX_IMAGE_DISPATCH_TOKEN[[:space:]]*=[[:space:]]*//p' \
+    "$HOME/.hermes/.env" 2>/dev/null | tr -d '\r' | tail -1 || true)
+  raw=${raw%\"}
+  raw=${raw#\"}
+  raw=${raw%\'}
+  raw=${raw#\'}
+  printf '%s' "$raw"
+}
+
+# The config command may print a helper line before the value; keep only a line
+# that starts like an image reference and trim it.
 read_pin() {
   local value
-  value=$("$HERMES" config get terminal.docker_image 2>/dev/null | tail -1 || true)
+  value=$("$HERMES" config get terminal.docker_image 2>/dev/null | tr -d '\r' |
+    sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' |
+    grep -E '^(ghcr\.io|docker\.io|localhost|quay\.io)/' | tail -1 || true)
   printf '%s' "$value"
 }
 
-# Digest of the image as podman recorded it for the ref. A locally built fixture
-# (the test hooks) has no repo digest, so fall back to the image ID there.
+# Digest podman recorded for the ref. A locally built fixture (the test hooks)
+# has no repo digest, so the image ID stands in there only.
 image_digest() {
   local ref="$1" digest
-  digest=$(podman image inspect --format '{{.Digest}}' "$ref")
-  if [ -z "$digest" ]; then
-    digest=$(podman image inspect --format '{{.Id}}' "$ref")
+  digest=$(podman image inspect --format '{{.Digest}}' "$ref") || return 1
+  if [ -z "$digest" ] && { [ -n "$TEST_REF" ] || [ -n "$FORCE_REF" ]; }; then
+    digest=$(podman image inspect --format '{{.Id}}' "$ref") || return 1
   fi
+  [ -n "$digest" ] || return 1
   printf '%s' "$digest"
 }
 
-pin_ref_for() { printf '%s@%s' "$IMAGE" "$1"; }
+pin_ref_for() {
+  [ -n "$1" ] || return 1
+  printf '%s@%s' "$IMAGE" "$1"
+}
+
+# Uniform curl calls: the bearer goes in a config on stdin, never in argv.
+gh_api() { # gh_api METHOD URL [json body]
+  local method="$1" url="$2" body="${3:-}"
+  if [ -n "$body" ]; then
+    printf 'header = "Authorization: Bearer %s"\n' "$token" |
+      curl -fsS --max-time "$HTTP_TIMEOUT" -X "$method" --config - \
+        -H "Accept: application/vnd.github+json" -d "$body" "$url"
+  else
+    printf 'header = "Authorization: Bearer %s"\n' "$token" |
+      curl -fsS --max-time "$HTTP_TIMEOUT" -X "$method" --config - \
+        -H "Accept: application/vnd.github+json" "$url"
+  fi
+}
+
+HERMES=$(command -v hermes || true)
+
+switched=0
+previous=""
+cid=""
+restore_previous() {
+  if [ "$switched" = 1 ] && [ -n "$previous" ] && [ -n "$HERMES" ]; then
+    "$HERMES" config set terminal.docker_image "$previous" >/dev/null 2>&1 || true
+    systemctl --user restart "$GATEWAY_UNIT" >/dev/null 2>&1 || true
+    switched=0
+  fi
+}
+remove_container() {
+  if [ -n "$cid" ]; then podman rm -f "$cid" >/dev/null 2>&1 || true; fi
+}
+status_now() { # status_now result extra-fields-json-suffix
+  local active
+  active=$(read_pin || true)
+  write_status "{\"result\":\"$1\"$2,\"active\":\"$active\",\"at\":\"$(now)\"}"
+}
+on_err() {
+  local rc=$?
+  echo "$(now) error rc=$rc"
+  restore_previous
+  status_now failed ""
+  exit "$rc"
+}
+on_signal() {
+  echo "$(now) interrupted by a signal"
+  restore_previous
+  remove_container
+  status_now failed ",\"reason\":\"interrupted\""
+  exit 1
+}
+cleanup() {
+  restore_previous
+  remove_container
+}
+trap on_err ERR
+trap on_signal TERM INT
+trap cleanup EXIT
+
+if [ -z "$HERMES" ]; then
+  echo "hermes CLI not found on PATH"
+  false
+fi
+if ! command -v podman >/dev/null; then
+  echo "podman not found on PATH"
+  false
+fi
 
 if [ -n "$TEST_REF" ] || [ -n "$FORCE_REF" ]; then
   ref="${TEST_REF:-$FORCE_REF}"
 else
-  upstream=$(curl -fsSL "$UPSTREAM_API" | python3 -c \
+  # One clear failure beats three retried 401s: the package must answer
+  # anonymously before anything else runs.
+  if ! curl -fsS --max-time "$HTTP_TIMEOUT" \
+    "https://ghcr.io/token?scope=repository:${IMAGE#ghcr.io/}:pull&service=ghcr.io" >/dev/null; then
+    echo "GHCR package not available anonymously: ${IMAGE}"
+    false
+  fi
+
+  upstream=$(curl -fsSL --max-time "$HTTP_TIMEOUT" "$UPSTREAM_API" | python3 -c \
     'import json,sys; print(next(i["digest"] for i in json.load(sys.stdin)["images"] if i["architecture"]=="arm64"))')
 
   pulled=0
   for i in 1 2 3; do
-    podman pull --quiet "${IMAGE}:latest" && { pulled=1; break; }
-    sleep $((i * 30))
+    if timeout "$PULL_TIMEOUT" podman pull --quiet "${IMAGE}:latest"; then
+      pulled=1
+      break
+    fi
+    [ "$i" -lt 3 ] && sleep $((i * PULL_BACKOFF))
   done
   [ "$pulled" = 1 ]
 
@@ -80,24 +187,30 @@ else
     '{{index .Config.Labels "org.opencontainers.image.base.digest"}}' "${IMAGE}:latest")
 
   if [ "$published_base" != "$upstream" ]; then
-    token=$(sed -n 's/^SANDBOX_IMAGE_DISPATCH_TOKEN=//p' "$HOME/.hermes/.env" 2>/dev/null | head -1 || true)
-    [ -n "$token" ] || { echo "no SANDBOX_IMAGE_DISPATCH_TOKEN"; false; }
+    token=$(read_token)
+    if [ -z "$token" ]; then
+      if grep -Eq '^[[:space:]]*(export[[:space:]]+)?SANDBOX_IMAGE_DISPATCH_TOKEN[[:space:]]*=' \
+        "$HOME/.hermes/.env" 2>/dev/null; then
+        echo "SANDBOX_IMAGE_DISPATCH_TOKEN is empty in ~/.hermes/.env"
+      else
+        echo "no SANDBOX_IMAGE_DISPATCH_TOKEN in ~/.hermes/.env"
+      fi
+      false
+    fi
     dispatched_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    curl -fsS -X POST \
-      --oauth2-bearer "$token" \
-      -H "Accept: application/vnd.github+json" \
+    gh_api POST \
       "https://api.github.com/repos/${REPO}/actions/workflows/${WORKFLOW}/dispatches" \
-      -d '{"ref":"main"}' >/dev/null
+      '{"ref":"main"}' >/dev/null
     ok=0
     for _ in $(seq 1 40); do
       sleep 30
-      run=$(curl -fsS --oauth2-bearer "$token" \
-        "https://api.github.com/repos/${REPO}/actions/runs?event=workflow_dispatch&branch=main&per_page=5")
+      run=$(gh_api GET \
+        "https://api.github.com/repos/${REPO}/actions/runs?event=workflow_dispatch&branch=main&per_page=10")
       run_state=$(printf '%s' "$run" | python3 -c '
 import json,sys
 cutoff=sys.argv[1]
 runs=[r for r in json.load(sys.stdin)["workflow_runs"] if r["created_at"] >= cutoff]
-r=min(runs, key=lambda x: x["created_at"]) if runs else None
+r=max(runs, key=lambda x: x["created_at"]) if runs else None
 print("none:none" if r is None else r["status"]+":"+str(r["conclusion"]))' "$dispatched_at")
       case "$run_state" in
         none:*) ;;
@@ -106,39 +219,80 @@ print("none:none" if r is None else r["status"]+":"+str(r["conclusion"]))' "$dis
       esac
     done
     if [ "$ok" != 1 ]; then
-      echo "build timed out"
+      echo "build still running after 20 minutes; the next run picks it up"
       false
     fi
-    podman pull --quiet "${IMAGE}:latest"
+    pulled=0
+    for i in 1 2 3; do
+      if timeout "$PULL_TIMEOUT" podman pull --quiet "${IMAGE}:latest"; then
+        pulled=1
+        break
+      fi
+      [ "$i" -lt 3 ] && sleep $((i * PULL_BACKOFF))
+    done
+    [ "$pulled" = 1 ]
+    published_base=$(podman image inspect --format \
+      '{{index .Config.Labels "org.opencontainers.image.base.digest"}}' "${IMAGE}:latest")
+    if [ "$published_base" != "$upstream" ]; then
+      echo "build finished but latest still carries ${published_base}, expected ${upstream}"
+      false
+    fi
   fi
   ref="${IMAGE}:latest"
 fi
 
-new=$(image_digest "$ref")
-current=$(read_pin)
-[ -n "$current" ] || { echo "cannot read terminal.docker_image"; false; }
-current_digest="${current##*@}"
-
-failed_ref=$(python3 -c \
-  'import json,sys; print(json.load(open(sys.argv[1])).get("failed",""))' "$STATE" 2>/dev/null || true)
-failed_digest="${failed_ref##*@}"
-if [ -z "$FORCE_REF" ] && [ -n "$failed_digest" ] && [ "$new" = "$failed_digest" ]; then
-  write_status "{\"result\":\"quarantined\",\"digest\":\"$new\",\"at\":\"$(now)\"}"
-  echo "quarantined: $new"
-  exit 0
+if ! new=$(image_digest "$ref"); then
+  echo "cannot read the image digest of $ref"
+  false
 fi
+case "$new" in
+  sha256:*) ;;
+  *)
+    echo "bad digest: $new"
+    false
+    ;;
+esac
 
+current=$(read_pin)
+if [ -z "$current" ]; then
+  echo "cannot read terminal.docker_image"
+  false
+fi
+current_digest="${current##*@}"
+echo "current=$current new=$new"
+
+# A digest that is already the active pin is never quarantined: it is what the
+# gateway is running right now, so treating it as failed would block updates.
 if [ -z "$FORCE_REF" ] && [ "$new" = "$current_digest" ]; then
   write_status "{\"result\":\"noop\",\"active\":\"$current\",\"at\":\"$(now)\"}"
   echo "no change: $new"
   exit 0
 fi
 
-cid=""
-cleanup() {
-  if [ -n "$cid" ]; then podman rm -f "$cid" >/dev/null 2>&1 || true; fi
-}
-trap cleanup EXIT
+failed_digest=$(state_field failed)
+failed_digest="${failed_digest##*@}"
+if [ -z "$FORCE_REF" ] && [ -n "$failed_digest" ] && [ "$new" = "$failed_digest" ]; then
+  failed_at=$(state_field at)
+  fresh=$(python3 - "$failed_at" "$QUARANTINE_DAYS" <<'PY'
+import sys, datetime
+stamp, days = sys.argv[1], int(sys.argv[2])
+try:
+    when = datetime.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
+except ValueError:
+    print("yes")
+    sys.exit(0)
+age = datetime.datetime.utcnow() - when
+print("yes" if age.days < days else "no")
+PY
+)
+  if [ "$fresh" = yes ]; then
+    write_status "{\"result\":\"quarantined\",\"digest\":\"$new\",\"at\":\"$(now)\"}"
+    echo "quarantined: $new"
+    exit 0
+  fi
+  echo "quarantine expired, retrying $new"
+fi
+
 cid=$(podman run -d "$ref")
 podman exec -u pn "$cid" sandbox-selfcheck
 
@@ -154,6 +308,7 @@ if [ -n "$FORCE_REF" ]; then
 else
   pin_ref=$(pin_ref_for "$new")
 fi
+switched=1
 "$HERMES" config set terminal.docker_image "$pin_ref"
 write_state "$pin_ref" "$current" ""
 systemctl --user restart "$GATEWAY_UNIT" || true
@@ -166,14 +321,16 @@ done
 
 if [ "$ok" != 1 ]; then
   echo "gateway failed to start; rolling back to $previous"
+  switched=1
   "$HERMES" config set terminal.docker_image "$previous"
+  write_state "$previous" "" "$pin_ref"
+  switched=0
   systemctl --user restart "$GATEWAY_UNIT" || true
   ok=0
   for _ in $(seq 1 $((WAIT_SECONDS / 2))); do
     systemctl --user is-active --quiet "$GATEWAY_UNIT" && { ok=1; break; }
     sleep 2
   done
-  write_state "$previous" "" "$pin_ref"
   if [ "$ok" = 1 ]; then
     write_status "{\"result\":\"rolled-back\",\"active\":\"$previous\",\"failed\":\"$pin_ref\",\"at\":\"$(now)\"}"
   else
@@ -182,6 +339,7 @@ if [ "$ok" != 1 ]; then
   exit 1
 fi
 
+switched=0
 write_state "$pin_ref" "$current" ""
 write_status "{\"result\":\"updated\",\"active\":\"$pin_ref\",\"previous\":\"$current\",\"at\":\"$(now)\"}"
 echo "updated to $new"

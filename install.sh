@@ -32,13 +32,16 @@ for entry in "${targets[@]}"; do
   rest=${entry#*:}
   dst=${rest%%:*}
   mode=${rest##*:}
-  if [ -f "$dst" ] && cmp -s "$src" "$dst"; then
+  want=${mode#0}
+  have=""
+  [ -f "$dst" ] && have=$(stat -c '%a' "$dst")
+  if [ "$have" = "$want" ] && cmp -s "$src" "$dst"; then
     echo "ok    $dst"
     continue
   fi
   drift=1
   if [ "$check" = 1 ]; then
-    echo "DRIFT $dst"
+    echo "DRIFT $dst (mode ${have:-missing}, want $want)"
     continue
   fi
   install -m "$mode" "$src" "$dst"
@@ -52,9 +55,25 @@ if [ "$check" = 1 ]; then
     echo "DRIFT timer not enabled"
     drift=1
   fi
-  exit "$drift"
+  if systemctl --user cat hermes-sandbox-update.service >/dev/null 2>&1; then
+    echo "ok    service unit loads"
+  else
+    echo "DRIFT service unit does not load"
+    drift=1
+  fi
+else
+  systemctl --user daemon-reload
+  systemctl --user enable --now hermes-sandbox-update.timer
+  systemctl --user list-timers hermes-sandbox-update.timer --no-pager
 fi
 
-systemctl --user daemon-reload
-systemctl --user enable --now hermes-sandbox-update.timer
-systemctl --user list-timers hermes-sandbox-update.timer --no-pager
+# A user timer only fires while the user manager runs: without lingering it
+# stops at logout and 04:40 never happens on a headless box.
+linger=$(loginctl show-user "$USER" -p Linger --value 2>/dev/null || echo unknown)
+case "$linger" in
+  yes) echo "ok    lingering enabled" ;;
+  no) echo "WARN lingering is off: run 'loginctl enable-linger $USER' or the timer stops at logout" ;;
+  *) echo "WARN cannot read linger state for $USER" ;;
+esac
+
+[ "$drift" = 0 ]

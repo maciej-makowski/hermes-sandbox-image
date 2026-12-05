@@ -5,8 +5,9 @@ Customised sandbox image for the Hermes agent on rpi5-0.
 The image adds the tools the agent reaches for from a shell to the upstream
 `nousresearch/hermes-sandbox:desktop` image, pinned by its arm64 digest.
 
-The repo and package currently live under `slopervisor`; they move to `maciej-makowski`
-in a later transfer.
+The repo and package live under `maciej-makowski`. The package is created by the
+first workflow run after the transfer; until it exists and is public the Pi
+cannot pull it, and the updater says so and exits.
 
 ## What it adds
 
@@ -62,9 +63,10 @@ the published image is behind the upstream digest.
 Full contract, status values, hooks and the recorded deviations from the design
 doc: `docs/updater.md`.
 
-The updater targets `ghcr.io/maciej-makowski/hermes-sandbox` and
-`maciej-makowski/hermes-sandbox-image`; install it after the transfer, or set the
-two constants in the script to the current namespace for a trial run.
+The updater and the workflow both name `ghcr.io/maciej-makowski/hermes-sandbox` and
+`maciej-makowski/hermes-sandbox-image`. `SANDBOX_IMAGE_REF` and
+`SANDBOX_IMAGE_REPO` override the image and the repo for a trial run; the hooks
+read the image name off the current pin, so they follow whatever the pin uses.
 
 ## Roll back
 
