@@ -1,0 +1,6 @@
+[Unit]
+Description=Update the Hermes sandbox image
+
+[Service]
+Type=oneshot
+ExecStart=%h/bin/hermes-sandbox-update.sh

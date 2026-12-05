@@ -45,9 +45,26 @@ The GHCR package must be public once, or the Pi cannot pull it anonymously.
 
 ## Use on rpi5-0
 
-`terminal.docker_image` points at the image digest. The Pi timer
-(`hermes-sandbox-update.timer`) pulls `latest`, runs the self-check, pins the digest,
-restarts the gateway, and rolls back if the gateway does not come up.
+Install the updater once, as the `hermes` user, from a checkout:
+
+```bash
+./install.sh
+systemctl --user start hermes-sandbox-update.service   # one attended run
+cat ~/.hermes/sandbox-image.status
+tests/hooks.sh                                         # phase-2 gate checks
+```
+
+`hermes-sandbox-update.timer` then runs at 04:40 UTC: it pulls `latest`, runs the
+self-check, pins the digest in `terminal.docker_image`, restarts the gateway, and
+rolls back if the gateway does not come up. It dispatches `build.yml` itself when
+the published image is behind the upstream digest.
+
+Full contract, status values, hooks and the recorded deviations from the design
+doc: `docs/updater.md`.
+
+The updater targets `ghcr.io/maciej-makowski/hermes-sandbox` and
+`maciej-makowski/hermes-sandbox-image`; install it after the transfer, or set the
+two constants in the script to the current namespace for a trial run.
 
 ## Roll back
 
