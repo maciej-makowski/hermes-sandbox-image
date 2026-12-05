@@ -113,13 +113,17 @@ if [ "${RUN_LIVE:-0}" = 1 ]; then
   rm -f "$STATE"
   if "$target" >/dev/null 2>&1; then ok "live run exited 0"; else no "live run exited non-zero"; fi
   case "$(result_of)" in
-    noop) ok "live status is noop" ;;
+    noop)
+      assert_eq "live noop leaves the pin" "$pin" "$(current_pin)"
+      ;;
     updated)
+      status_active=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["active"])' "$STATUS")
+      assert_eq "live update moved the pin to the status active ref" "$status_active" "$(current_pin)"
       hermes config set terminal.docker_image "$pin"
       systemctl --user restart "$GATEWAY_UNIT" || true
-      ok "live status is updated (the box was behind); pin restored and the gateway restarted"
+      ok "live update restored to the previous pin and restarted the gateway"
       ;;
-    *) no "live status is $(result_of), expected noop" ;;
+    *) no "live status is $(result_of), expected noop or updated" ;;
   esac
   assert_eq "pin unchanged after the live run" "$pin" "$(current_pin)"
 else

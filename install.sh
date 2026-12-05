@@ -69,11 +69,12 @@ fi
 
 # A user timer only fires while the user manager runs: without lingering it
 # stops at logout and 04:40 never happens on a headless box.
-linger=$(loginctl show-user "$USER" -p Linger --value 2>/dev/null || echo unknown)
+current_user=$(id -un)
+linger=$(loginctl show-user "$current_user" -p Linger --value 2>/dev/null || echo unknown)
 case "$linger" in
   yes) echo "ok    lingering enabled" ;;
-  no) echo "WARN lingering is off: run 'loginctl enable-linger $USER' or the timer stops at logout" ;;
-  *) echo "WARN cannot read linger state for $USER" ;;
+  no) echo "WARN lingering is off: run 'loginctl enable-linger $current_user' or the timer stops at logout" ;;
+  *) echo "WARN cannot read linger state for $current_user" ;;
 esac
 
 [ "$drift" = 0 ]

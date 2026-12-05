@@ -42,9 +42,11 @@ Runtime state, all under `~/.hermes/`:
 7. Read the digest podman recorded for `latest`; an empty or malformed digest is a
    hard failure, never a pin ending in `@`.
 8. Compare with the pin. Equal means `result: noop`.
-9. Skip when the digest is the recorded `failed` one and that record is younger
-   than `QUARANTINE_DAYS` (default 7): `result: quarantined`. An expired record is
-   retried. A digest that equals the active pin is never quarantined.
+9. Skip the switch when the digest is the recorded `failed` one and that record
+   is younger than `QUARANTINE_DAYS` (default 7): `result: quarantined`. The pull
+   and the dispatch have already run by this point, so a quarantined day costs
+   one registry call, not a skipped check. An expired record is retried, and a
+   digest that equals the active pin is never quarantined.
 10. Start the image, run `sandbox-selfcheck` inside it as `pn`. A failure exits
     non-zero with `result: failed` and the pin untouched.
 11. Set `terminal.docker_image` to `IMAGE@<digest>`, write the state, restart
@@ -87,16 +89,19 @@ reaches the gateway.
 | `GATEWAY_UNIT` | Unit the restart and the poll use; point it at a unit that never activates to exercise the rollback |
 | `WAIT_SECONDS` | Length of the two poll loops |
 | `PULL_BACKOFF` | Seconds between pull retries (0 in tests) |
-| `PULL_TIMEOUT`, `HTTP_TIMEOUT` | Per-call limits; no network call can hold the lock forever |
+| `PULL_TIMEOUT`, `HTTP_TIMEOUT`, `SYSTEMCTL_TIMEOUT`, `HERMES_TIMEOUT` | Per-call limits; no call can hold the lock forever |
+| `DISPATCH_TRIES`, `DISPATCH_POLL` | Dispatch polling: 40 tries 30 s apart (20 minutes) by default |
 | `QUARANTINE_DAYS` | How long a failed digest is skipped |
 | `SANDBOX_IMAGE_REF`, `SANDBOX_IMAGE_REPO` | Override the image and the repo |
 
 `tests/logic.sh` drives every result with stub `hermes`, `podman`, `systemctl` and
-`curl` on PATH and `HOME` in a temp dir: noop, updated, self-check failure,
-rolled-back, failed, quarantine and its expiry, `TEST_REF`, `FORCE_REF`, an
-unreadable digest, an empty pin, a config set that fails after the switch, a
-failing pull, the dispatch path, a missing token, and `SIGTERM` mid-poll. It runs
-in CI.
+`curl` on PATH and `HOME` in a temp dir, 60 assertions: noop, updated,
+self-check failure, rolled-back, failed, quarantine and its expiry, `TEST_REF`,
+`FORCE_REF`, a failing and an empty digest, a digest that is not sha256, the GHCR
+preflight (private package, unreachable registry), an empty pin, a config set
+that fails at the switch, a failing pull, the dispatch path (success, failed
+build, build still running, build that did not move the label), a missing token,
+and `SIGTERM` mid-poll. It runs in CI.
 
 `tests/hooks.sh` runs on the box. It builds its fixtures from the locally present
 image (a tag of it, and a one-line build that removes

@@ -27,6 +27,9 @@ assert_state() { # assert_state label 'python expression over d'
     no "$1"
   fi
 }
+assert_grep() { # assert_grep label pattern file
+  if grep -q "$2" "$3"; then ok "$1"; else no "$1"; fi
+}
 assert_status_field() { # assert_status_field label field
   if python3 -c "import json,sys;d=json.load(open('$STATUS_FILE'));sys.exit(0 if d.get('$2') else 1)" 2>/dev/null; then
     ok "$1"
@@ -44,11 +47,21 @@ cat >"$work/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 all=$*
 cat >/dev/null 2>&1 || true
+# The preflight asks for the status code with -w; nothing else does.
+case "$all" in
+  *"-w"*) echo "${STUB_GHCR_CODE:-200}"; exit 0 ;;
+esac
 case "$all" in
   *ghcr.io/token*) echo '{"token":"anon"}' ;;
   *hub.docker.com*) cat "$STUB_UPSTREAM_FILE" ;;
   *dispatches*) echo '{}' ;;
-  *actions/runs*) cat "$STUB_RUNS_FILE" ;;
+  *actions/runs*)
+    case "${STUB_RUNS_MODE:-success}" in
+      fail) echo '{"workflow_runs":[{"status":"completed","conclusion":"failure","created_at":"2999-01-01T00:00:00Z"}]}' ;;
+      running) echo '{"workflow_runs":[{"status":"in_progress","conclusion":null,"created_at":"2999-01-01T00:00:00Z"}]}' ;;
+      *) cat "$STUB_RUNS_FILE" ;;
+    esac
+    ;;
   *) echo "unexpected curl call: $all" >&2; exit 9 ;;
 esac
 STUB
@@ -79,10 +92,13 @@ case "$cmd" in
   rm) exit 0 ;;
   exec) exit "${STUB_SELFCHECK:-0}" ;;
   image)
-    if [ "${STUB_INSPECT_FAIL:-0}" = 1 ]; then exit 125; fi
     case "$*" in
+      *'{{.Digest}}'*)
+        if [ "${STUB_DIGEST_FAIL:-0}" = 1 ]; then exit 125; fi
+        if [ "${STUB_DIGEST_EMPTY:-0}" = 1 ]; then exit 0; fi
+        seq_next "${STUB_DIGEST_SEQ:-sha256:aaaa}" "$HOME/digest_n"
+        ;;
       *base.digest*) seq_next "${STUB_BASE_SEQ:-sha256:upstream}" "$HOME/base_n" ;;
-      *'{{.Digest}}'*) seq_next "${STUB_DIGEST_SEQ:-sha256:aaaa}" "$HOME/digest_n" ;;
       *'{{.Id}}'*) echo sha256:imageid ;;
       *) echo "unexpected podman image call: $*" >&2; exit 9 ;;
     esac
@@ -248,14 +264,51 @@ run "$PIN_A" FORCE_REF="localhost/copy:latest" STUB_DIGEST_SEQ="sha256:aaaa" \
 assert_eq "FORCE_REF restores the pin" "$PIN_A" "$(current_pin)"
 assert_state "FORCE_REF rollback recorded" 'd.get("failed")'
 
-# 11. an unreadable digest is a hard failure, never a pin ending in @
-if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_INSPECT_FAIL=1; then
-  no "inspect failure exited 0"
+# 11. a digest read that fails is a hard failure, never a pin ending in @
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_DIGEST_FAIL=1; then
+  no "digest failure exited 0"
 else
-  ok "inspect failure exited non-zero"
+  ok "digest failure exited non-zero"
 fi
-assert_eq "inspect failure status" failed "$(status_of "$STATUS_FILE")"
-assert_eq "inspect failure leaves the pin" "$PIN_A" "$(current_pin)"
+assert_eq "digest failure status" failed "$(status_of "$STATUS_FILE")"
+assert_eq "digest failure leaves the pin" "$PIN_A" "$(current_pin)"
+
+# 11b. an empty digest on the production path is a hard failure too
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_DIGEST_EMPTY=1; then
+  no "empty digest exited 0"
+else
+  ok "empty digest exited non-zero"
+fi
+assert_eq "empty digest status" failed "$(status_of "$STATUS_FILE")"
+assert_eq "empty digest leaves the pin" "$PIN_A" "$(current_pin)"
+
+# 11c. a digest that is not a sha256 is rejected
+if run "$PIN_A" STUB_DIGEST_SEQ="not-a-digest"; then
+  no "bad digest exited 0"
+else
+  ok "bad digest exited non-zero"
+fi
+assert_eq "bad digest status" failed "$(status_of "$STATUS_FILE")"
+assert_eq "bad digest leaves the pin" "$PIN_A" "$(current_pin)"
+
+# 11d. a missing or private package fails at the preflight, not three pulls later
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_GHCR_CODE=403; then
+  no "preflight failure exited 0"
+else
+  ok "preflight failure exited non-zero"
+fi
+assert_eq "preflight failure status" failed "$(status_of "$STATUS_FILE")"
+assert_grep "preflight says the package is missing or private" \
+  'missing or not public' "$work/home/.hermes/logs/sandbox-image-update.log"
+
+# 11e. an unreachable registry is reported differently from a private package
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_GHCR_CODE=000; then
+  no "unreachable registry exited 0"
+else
+  ok "unreachable registry exited non-zero"
+fi
+assert_grep "unreachable registry says so" 'cannot reach ghcr.io' \
+  "$work/home/.hermes/logs/sandbox-image-update.log"
 
 # 12. an empty pin from the CLI is a hard failure
 if run "$PIN_A" STUB_PIN_EMPTY=1; then no "empty pin exited 0"; else ok "empty pin exited non-zero"; fi
@@ -286,6 +339,37 @@ else
   no "dispatch run exited $(rc)"
 fi
 assert_eq "dispatch run pins the new digest" "$NEW_PIN" "$(current_pin)"
+
+# 15b. the dispatched build fails: no pin change
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" \
+  STUB_BASE_SEQ="sha256:old|sha256:upstream" STUB_RUNS_MODE=fail \
+  DISPATCH_POLL=0 DISPATCH_TRIES=2; then
+  no "failed build exited 0"
+else
+  ok "failed build exited non-zero"
+fi
+assert_eq "failed build leaves the pin" "$PIN_A" "$(current_pin)"
+
+# 15c. the build never finishes inside the window: timeout, no pin change
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" \
+  STUB_BASE_SEQ="sha256:old|sha256:upstream" STUB_RUNS_MODE=running \
+  DISPATCH_POLL=0 DISPATCH_TRIES=2; then
+  no "build timeout exited 0"
+else
+  ok "build timeout exited non-zero"
+fi
+assert_eq "build timeout leaves the pin" "$PIN_A" "$(current_pin)"
+assert_grep "build timeout logs the in-flight build" 'build still running' \
+  "$work/home/.hermes/logs/sandbox-image-update.log"
+
+# 15d. the build succeeds but latest did not move: failure, not a silent noop
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" \
+  STUB_BASE_SEQ="sha256:old|sha256:old" DISPATCH_POLL=0; then
+  no "unmoved label exited 0"
+else
+  ok "unmoved label exited non-zero"
+fi
+assert_eq "unmoved label leaves the pin" "$PIN_A" "$(current_pin)"
 
 # 16. a missing dispatch token is reported, not silently skipped
 printf 'OTHER=1\n' >"$ENV_FILE"

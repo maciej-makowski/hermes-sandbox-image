@@ -26,6 +26,10 @@ PULL_TIMEOUT="${PULL_TIMEOUT:-300}"
 PULL_BACKOFF="${PULL_BACKOFF:-30}"
 HTTP_TIMEOUT="${HTTP_TIMEOUT:-60}"
 QUARANTINE_DAYS="${QUARANTINE_DAYS:-7}"
+DISPATCH_TRIES="${DISPATCH_TRIES:-40}"
+DISPATCH_POLL="${DISPATCH_POLL:-30}"
+SYSTEMCTL_TIMEOUT="${SYSTEMCTL_TIMEOUT:-60}"
+HERMES_TIMEOUT="${HERMES_TIMEOUT:-30}"
 
 mkdir -p "$(dirname "$LOG")"
 exec 9>"$LOCK"
@@ -71,9 +75,10 @@ read_token() {
 # that starts like an image reference and trim it.
 read_pin() {
   local value
-  value=$("$HERMES" config get terminal.docker_image 2>/dev/null | tr -d '\r' |
+  value=$(hm config get terminal.docker_image 2>/dev/null | tr -d '\r' |
     sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' |
-    grep -E '^(ghcr\.io|docker\.io|localhost|quay\.io)/' | tail -1 || true)
+    grep -E '^[a-z0-9]([a-z0-9.-]*[a-z0-9])?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?(@sha256:[0-9a-f]{1,64})?$' |
+    tail -1 || true)
   printf '%s' "$value"
 }
 
@@ -109,24 +114,36 @@ gh_api() { # gh_api METHOD URL [json body]
 }
 
 HERMES=$(command -v hermes || true)
+sc() { timeout "$SYSTEMCTL_TIMEOUT" systemctl "$@"; }
+hm() { timeout "$HERMES_TIMEOUT" "$HERMES" "$@"; }
 
 switched=0
+pin_changed=0
+attempted_ref=""
 previous=""
 cid=""
 restore_previous() {
   if [ "$switched" = 1 ] && [ -n "$previous" ] && [ -n "$HERMES" ]; then
-    "$HERMES" config set terminal.docker_image "$previous" >/dev/null 2>&1 || true
-    systemctl --user restart "$GATEWAY_UNIT" >/dev/null 2>&1 || true
+    if [ "$pin_changed" = 1 ]; then
+      hm config set terminal.docker_image "$previous" >/dev/null 2>&1 || true
+      if [ -n "$attempted_ref" ]; then write_state "$previous" "" "$attempted_ref"; fi
+      sc --user restart "$GATEWAY_UNIT" >/dev/null 2>&1 || true
+      pin_changed=0
+    fi
     switched=0
   fi
 }
 remove_container() {
   if [ -n "$cid" ]; then podman rm -f "$cid" >/dev/null 2>&1 || true; fi
 }
-status_now() { # status_now result extra-fields-json-suffix
-  local active
+status_now() { # status_now result [reason]
+  local active extra=""
   active=$(read_pin || true)
-  write_status "{\"result\":\"$1\"$2,\"active\":\"$active\",\"at\":\"$(now)\"}"
+  if [ "$1" = failed ] && [ -n "$attempted_ref" ]; then
+    extra=",\"failed\":\"$attempted_ref\""
+  fi
+  if [ -n "${2:-}" ]; then extra="$extra,\"reason\":\"$2\""; fi
+  write_status "{\"result\":\"$1\"$extra,\"active\":\"$active\",\"at\":\"$(now)\"}"
 }
 on_err() {
   local rc=$?
@@ -139,7 +156,7 @@ on_signal() {
   echo "$(now) interrupted by a signal"
   restore_previous
   remove_container
-  status_now failed ",\"reason\":\"interrupted\""
+  status_now failed interrupted
   exit 1
 }
 cleanup() {
@@ -163,12 +180,18 @@ if [ -n "$TEST_REF" ] || [ -n "$FORCE_REF" ]; then
   ref="${TEST_REF:-$FORCE_REF}"
 else
   # One clear failure beats three retried 401s: the package must answer
-  # anonymously before anything else runs.
-  if ! curl -fsS --max-time "$HTTP_TIMEOUT" \
-    "https://ghcr.io/token?scope=repository:${IMAGE#ghcr.io/}:pull&service=ghcr.io" >/dev/null; then
-    echo "GHCR package not available anonymously: ${IMAGE}"
-    false
-  fi
+  # anonymously before anything else runs, and the message says which failure.
+  code=$(curl -sS --max-time "$HTTP_TIMEOUT" -o /dev/null -w '%{http_code}' \
+    "https://ghcr.io/token?scope=repository:${IMAGE#ghcr.io/}:pull&service=ghcr.io" || echo 000)
+  case "$code" in
+    200) ;;
+    401 | 403) echo "GHCR package missing or not public: ${IMAGE}"; false ;;
+    000) echo "cannot reach ghcr.io for ${IMAGE}"; false ;;
+    *)
+      echo "ghcr.io answered HTTP ${code} for ${IMAGE}"
+      false
+      ;;
+  esac
 
   upstream=$(curl -fsSL --max-time "$HTTP_TIMEOUT" "$UPSTREAM_API" | python3 -c \
     'import json,sys; print(next(i["digest"] for i in json.load(sys.stdin)["images"] if i["architecture"]=="arm64"))')
@@ -202,8 +225,8 @@ else
       "https://api.github.com/repos/${REPO}/actions/workflows/${WORKFLOW}/dispatches" \
       '{"ref":"main"}' >/dev/null
     ok=0
-    for _ in $(seq 1 40); do
-      sleep 30
+    for _ in $(seq 1 "$DISPATCH_TRIES"); do
+      sleep "$DISPATCH_POLL"
       run=$(gh_api GET \
         "https://api.github.com/repos/${REPO}/actions/runs?event=workflow_dispatch&branch=main&per_page=10")
       run_state=$(printf '%s' "$run" | python3 -c '
@@ -309,26 +332,28 @@ else
   pin_ref=$(pin_ref_for "$new")
 fi
 switched=1
-"$HERMES" config set terminal.docker_image "$pin_ref"
+attempted_ref="$pin_ref"
+hm config set terminal.docker_image "$pin_ref"
+pin_changed=1
 write_state "$pin_ref" "$current" ""
-systemctl --user restart "$GATEWAY_UNIT" || true
+sc --user restart "$GATEWAY_UNIT" || true
 
 ok=0
 for _ in $(seq 1 $((WAIT_SECONDS / 2))); do
-  systemctl --user is-active --quiet "$GATEWAY_UNIT" && { ok=1; break; }
+  sc --user is-active --quiet "$GATEWAY_UNIT" && { ok=1; break; }
   sleep 2
 done
 
 if [ "$ok" != 1 ]; then
   echo "gateway failed to start; rolling back to $previous"
-  switched=1
-  "$HERMES" config set terminal.docker_image "$previous"
+  hm config set terminal.docker_image "$previous"
+  pin_changed=0
   write_state "$previous" "" "$pin_ref"
   switched=0
-  systemctl --user restart "$GATEWAY_UNIT" || true
+  sc --user restart "$GATEWAY_UNIT" || true
   ok=0
   for _ in $(seq 1 $((WAIT_SECONDS / 2))); do
-    systemctl --user is-active --quiet "$GATEWAY_UNIT" && { ok=1; break; }
+    sc --user is-active --quiet "$GATEWAY_UNIT" && { ok=1; break; }
     sleep 2
   done
   if [ "$ok" = 1 ]; then
