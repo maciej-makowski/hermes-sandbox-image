@@ -6,7 +6,7 @@ FROM ${UPSTREAM_REF}
 ARG UPSTREAM_DIGEST=unknown
 
 LABEL org.opencontainers.image.title="hermes-sandbox-image"
-LABEL org.opencontainers.image.source="https://github.com/slopervisor/hermes-sandbox-image"
+LABEL org.opencontainers.image.source="https://github.com/maciej-makowski/hermes-sandbox-image"
 LABEL org.opencontainers.image.base.name="docker.io/nousresearch/hermes-sandbox:desktop"
 LABEL org.opencontainers.image.base.digest="${UPSTREAM_DIGEST}"
 

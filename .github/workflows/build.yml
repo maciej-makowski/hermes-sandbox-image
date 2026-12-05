@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  IMAGE: ghcr.io/slopervisor/hermes-sandbox
+  IMAGE: ghcr.io/maciej-makowski/hermes-sandbox
   UPSTREAM_REPO: nousresearch/hermes-sandbox
   UPSTREAM_TAG: desktop
 

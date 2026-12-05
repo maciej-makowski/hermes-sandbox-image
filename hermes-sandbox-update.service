@@ -1,0 +1,10 @@
+[Unit]
+Description=Update the Hermes sandbox image
+
+[Service]
+Type=oneshot
+# The user manager's default PATH can miss ~/.local/bin, where a pipx or user
+# install of hermes lives. The script exits 1 with a status if it still cannot
+# find the CLI.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/bin/hermes-sandbox-update.sh
