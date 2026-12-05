@@ -329,10 +329,12 @@ else
 fi
 assert_eq "config set failure leaves the pin" "$PIN_A" "$(current_pin)"
 assert_status_field "config set failure status names the active image" active
-python3 -c 'import json,os,sys; p=sys.argv[1]; sys.exit(0 if not os.path.exists(p) or not json.load(open(p)).get("failed") else 1)' \
-  "$STATE_FILE" \
-  && ok "a config set that never landed records no failed digest" \
-  || no "a digest that never went live was recorded as failed"
+if python3 -c 'import json,os,sys; p=sys.argv[1]; sys.exit(0 if not os.path.exists(p) or not json.load(open(p)).get("failed") else 1)' \
+  "$STATE_FILE"; then
+  ok "a config set that never landed records no failed digest"
+else
+  no "a digest that never went live was recorded as failed"
+fi
 KEEP_STATE=1 run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" || true
 assert_eq "the next run is not quarantined" updated "$(status_of "$STATUS_FILE")"
 
