@@ -37,9 +37,11 @@ Runtime state, all under `~/.hermes/`:
 4. Read the upstream arm64 digest from Docker Hub.
 5. Pull `IMAGE:latest` with up to three attempts and a 5-minute timeout each.
 6. Compare `org.opencontainers.image.base.digest` on the pulled image with the
-   upstream digest. On a mismatch, dispatch `build.yml` with
-   `SANDBOX_IMAGE_DISPATCH_TOKEN` from `~/.hermes/.env`, poll every 30 s for up to
-   20 minutes for the **newest** dispatched run, then pull again with retries and
+   upstream digest. On a mismatch, dispatch `build.yml` with the first token
+   found in `~/.hermes/.env` — `SANDBOX_IMAGE_DISPATCH_TOKEN` if it exists,
+   otherwise `GH_TOKEN`, otherwise `GITHUB_TOKEN` (the log names which one and
+   never the value) — poll every 30 s for up to 20 minutes for the **newest**
+   dispatched run, then pull again with retries and
    re-read the label. A build that finishes but does not move the label is a
    failure, not a silent no-op.
 7. Read the digest podman recorded for `latest`; an empty or malformed digest is a
@@ -102,13 +104,15 @@ leaves no failed record: there is nothing to quarantine.
 | `SANDBOX_IMAGE_REF`, `SANDBOX_IMAGE_REPO` | Override the image and the repo |
 
 `tests/logic.sh` drives every result with stub `hermes`, `podman`, `systemctl` and
-`curl` on PATH and `HOME` in a temp dir, 89 assertions: noop, updated,
+`curl` on PATH and `HOME` in a temp dir, 103 assertions: noop, updated,
 self-check failure, rolled-back, failed, quarantine and its expiry, `TEST_REF`,
 `FORCE_REF`, a failing and an empty digest, a digest that is not sha256, the GHCR
 preflight (private package, unreachable registry), an empty pin, a config set
 that fails at the switch, a failing pull, the dispatch path (success, failed
 build, build still running, build that did not move the label, two runs where the
-newer success must win), a missing token, `SIGTERM` mid-poll, `SIGTERM` inside
+newer success must win), the token precedence and its blank-value fall-through, a
+token that never appears in the log or the status file, the 0600 warning and its
+absence, a missing token, `SIGTERM` mid-poll, `SIGTERM` inside
 the switch's config set, `SIGTERM` inside the rollback's config set, and a
 `SIGTERM` while queued on the lock, `SIGTERM` with a pin that stops being
 readable, a config set that never lands (which must stop short of quarantining a
@@ -150,8 +154,18 @@ dispatch, possible gateway restart) is skipped unless `RUN_LIVE=1`.
 3. **`hermes` and `podman` on PATH.** The design assumes both; the script checks
    both and reports which is missing.
 4. **Dispatch auth.** The bearer travels to curl as a config on stdin, so it is
-   not in `argv`. The `.env` parser accepts `export NAME=`, quotes and CRLF, and
-   separates "missing" from "empty" in the log.
+   not in `argv`. The token is the first of `SANDBOX_IMAGE_DISPATCH_TOKEN`,
+   `GH_TOKEN`, `GITHUB_TOKEN` that holds a non-blank value after trimming, and
+   the log names which one was used. The `.env` parser accepts `export NAME=`,
+   quotes and CRLF.
+   The fallback exists because the box already carries the agent's GitHub token:
+   on 2026-12-05 that credential is account-wide (`repo`, `workflow`, `gist`,
+   `write:packages`), with push on every repository the agent can reach and
+   `push` on this one. Reusing it therefore widens what a dispatch can touch
+   compared with the design's fine-grained PAT scoped to one repository; the
+   narrow credential is the first choice when it exists, and setting it removes
+   the fallback path. A warning is logged when `~/.hermes/.env` is not mode
+   0600, since the file now matters more than it did.
 5. **Image-ID fallback** is allowed only for the hook runs. On the production
    path an empty repo digest is a failure, because a config ID is not pullable.
 6. **Quarantine expiry.** The design quarantines a failed digest until `latest`

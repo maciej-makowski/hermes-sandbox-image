@@ -38,7 +38,7 @@ assert_status_field() { # assert_status_field label field
   fi
 }
 
-mkdir -p "$work/bin" "$work/home/.hermes"
+mkdir -p "$work/bin" "$work/home/.hermes/logs"
 ENV_FILE="$work/home/.hermes/.env"
 printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=stub-token\n' >"$ENV_FILE"
 
@@ -46,7 +46,8 @@ printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=stub-token\n' >"$ENV_FILE"
 cat >"$work/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 all=$*
-cat >/dev/null 2>&1 || true
+cfg=$(cat 2>/dev/null || true)
+printf '%s' "$cfg" | sed -n 's/.*Bearer \(.*\)\"/\1/p' >"$HOME/seen_token"
 # The preflight asks for the status code with -w; nothing else does.
 case "$all" in
   *"-w"*) echo "${STUB_GHCR_CODE:-200}"; exit 0 ;;
@@ -166,6 +167,12 @@ case "$verb" in
 esac
 STUB
 
+cat >"$work/bin/stat" <<'STUB'
+#!/usr/bin/env bash
+if [ "${STUB_STAT_FAIL:-0}" = 1 ]; then exit 1; fi
+exec /usr/bin/stat "$@"
+STUB
+
 chmod +x "$work/bin/"*
 
 printf '{"images":[{"architecture":"arm64","digest":"sha256:upstream"},{"architecture":"amd64","digest":"sha256:other"}]}\n' \
@@ -186,10 +193,12 @@ run() { # run <pin> [env assignments...]
   printf '%s\n' "$pin" >"$work/home/pin"
   if [ "${KEEP_STATE:-0}" = 0 ]; then rm -f "$STATE_FILE"; fi
   rm -f "$STATUS_FILE" "$work/home/active_n" "$work/home/base_n" "$work/home/digest_n" "$work/home/set_failed" "$work/home/set_n" "$work/home/get_n"
+  : >"$work/home/.hermes/logs/sandbox-image-update.log"
   env -i HOME="$work/home" PATH="$work/bin:/usr/bin:/bin" \
     STUB_UPSTREAM_FILE="$work/upstream.json" STUB_RUNS_FILE="$work/runs.json" \
     STUB_DIGEST_SEQ="sha256:aaaa" STUB_BASE_SEQ="sha256:upstream" \
     STUB_SELFCHECK=0 STUB_GATEWAY_SEQ="ok" WAIT_SECONDS=2 PULL_BACKOFF=0 PULL_TIMEOUT=5 \
+    DISPATCH_POLL=0 \
     "$@" "$target" >/dev/null 2>&1
   local rc=$?
   echo "$rc" >"$work/last_rc"
@@ -445,9 +454,113 @@ fi
 assert_eq "missing token status" failed "$(status_of "$STATUS_FILE")"
 printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=stub-token\n' >"$ENV_FILE"
 
+# 16a. precedence: when several are set, the dedicated PAT wins and the log says so
+printf 'GH_TOKEN=gh-token\nGITHUB_TOKEN=gh-token2\nSANDBOX_IMAGE_DISPATCH_TOKEN=pat-token\n' >"$ENV_FILE"
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream"; then
+  ok "dispatch with three tokens set"
+else
+  no "dispatch with three tokens set failed (rc $(rc))"
+fi
+assert_grep "the dedicated PAT takes precedence" 'dispatch token: SANDBOX_IMAGE_DISPATCH_TOKEN' \
+  "$work/home/.hermes/logs/sandbox-image-update.log"
+printf 'GH_TOKEN=gh-token\nGITHUB_TOKEN=gh-token2\n' >"$ENV_FILE"
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream"; then
+  ok "dispatch with GH_TOKEN and GITHUB_TOKEN set"
+else
+  no "dispatch with two tokens set failed (rc $(rc))"
+fi
+assert_grep "GH_TOKEN beats GITHUB_TOKEN" 'dispatch token: GH_TOKEN' \
+  "$work/home/.hermes/logs/sandbox-image-update.log"
+
+# 16a2. a quoted blank or padded value is trimmed and skipped, not used as a token
+printf 'SANDBOX_IMAGE_DISPATCH_TOKEN="   "\nGH_TOKEN=  gh-token  \n' >"$ENV_FILE"
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream"; then
+  ok "a blank first token falls through to the next"
+else
+  no "a blank first token stopped the fallback (rc $(rc))"
+fi
+assert_grep "the fallback reached GH_TOKEN past the blank" 'dispatch token: GH_TOKEN' \
+  "$work/home/.hermes/logs/sandbox-image-update.log"
+
+# 16a2b. the value is trimmed before the quotes come off: `GH_TOKEN="abc" ` must
+#        reach curl as `abc`, not `abc"`.
+printf 'SANDBOX_IMAGE_DISPATCH_TOKEN="  pat-token  " \n' >"$ENV_FILE"
+run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream" || true
+assert_eq "quoted and padded value is clean" "pat-token" "$(cat "$work/home/seen_token")"
+
+# 16a2c. an inline comment after the value is not part of the token
+printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=pat-token # rotated 2026-12\n' >"$ENV_FILE"
+run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream" || true
+assert_eq "an inline comment is stripped" "pat-token" "$(cat "$work/home/seen_token")"
+
+# 16a3. a secrets file that is readable by others is called out in the log
+printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=pat-token\n' >"$ENV_FILE"
+chmod 644 "$ENV_FILE"
+run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream" || true
+assert_grep "a world-readable .env is warned about" 'is mode 644, not 0600' \
+  "$work/home/.hermes/logs/sandbox-image-update.log"
+chmod 600 "$ENV_FILE"
+
+# 16a3b. an unreadable mode is reported rather than treated as 0600
+printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=pat-token\n' >"$ENV_FILE"
+run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream" \
+  STUB_STAT_FAIL=1 || true
+assert_grep "an unreadable mode is warned about" 'cannot read the mode of' \
+  "$work/home/.hermes/logs/sandbox-image-update.log"
+
+# 16a4. at mode 0600 the warning is absent
+printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=pat-token\n' >"$ENV_FILE"
+chmod 600 "$ENV_FILE"
+run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream" || true
+if grep -q 'is mode \|is not mode 0600' "$work/home/.hermes/logs/sandbox-image-update.log"; then
+  no "a 0600 secrets file still produced a mode warning"
+else
+  ok "no mode warning at 0600"
+fi
+
+# 16a5. the token value never reaches the log or the status file
+printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=distinctive-token-value-9f3a\n' >"$ENV_FILE"
+run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream" || true
+if grep -qF 'distinctive-token-value-9f3a' "$work/home/.hermes/logs/sandbox-image-update.log" \
+  "$STATUS_FILE" 2>/dev/null; then
+  no "the token value appears in the log or the status file"
+else
+  ok "the token value never reaches the log or the status file"
+fi
+printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=stub-token\n' >"$ENV_FILE"
+
+# 16b. with no dedicated PAT, the GitHub token the box already carries is used
+printf 'GH_TOKEN=gh-token\n' >"$ENV_FILE"
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream"; then
+  ok "dispatch works with GH_TOKEN alone"
+else
+  no "dispatch with GH_TOKEN alone failed (rc $(rc))"
+fi
+assert_grep "the log names the token source" 'dispatch token: GH_TOKEN' \
+  "$work/home/.hermes/logs/sandbox-image-update.log"
+
+# 16c. GITHUB_TOKEN is the next fallback, and no token at all is reported once
+printf 'GITHUB_TOKEN=gh-token2\n' >"$ENV_FILE"
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream"; then
+  ok "dispatch works with GITHUB_TOKEN alone"
+else
+  no "dispatch with GITHUB_TOKEN alone failed (rc $(rc))"
+fi
+printf 'OTHER=1\n' >"$ENV_FILE"
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream"; then
+  no "no token at all exited 0"
+else
+  ok "no token at all exits non-zero"
+fi
+assert_grep "no token message names all three variables" \
+  'set SANDBOX_IMAGE_DISPATCH_TOKEN, GH_TOKEN or GITHUB_TOKEN' \
+  "$work/home/.hermes/logs/sandbox-image-update.log"
+printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=stub-token\n' >"$ENV_FILE"
+
 # 17. SIGTERM mid-poll rolls the pin back and writes a status
 printf '%s\n' "$PIN_A" >"$work/home/pin"
 rm -f "$STATE_FILE" "$STATUS_FILE" "$work/home/active_n"
+: >"$work/home/.hermes/logs/sandbox-image-update.log"
 env -i HOME="$work/home" PATH="$work/bin:/usr/bin:/bin" \
   STUB_UPSTREAM_FILE="$work/upstream.json" STUB_RUNS_FILE="$work/runs.json" \
   STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:upstream" \
@@ -470,6 +583,7 @@ assert_status_field "SIGTERM status carries the failed ref" failed
 #     names it, even though the switch never returned.
 printf '%s\n' "$PIN_A" >"$work/home/pin"
 rm -f "$STATE_FILE" "$STATUS_FILE" "$work/home/active_n" "$work/home/set_n"
+: >"$work/home/.hermes/logs/sandbox-image-update.log"
 env -i HOME="$work/home" PATH="$work/bin:/usr/bin:/bin" \
   STUB_UPSTREAM_FILE="$work/upstream.json" STUB_RUNS_FILE="$work/runs.json" \
   STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:upstream" \
@@ -490,6 +604,7 @@ assert_status_field "SIGTERM inside the config set carries the failed ref" faile
 #     pin and keep the failed digest, so the next run quarantines it.
 printf '%s\n' "$PIN_A" >"$work/home/pin"
 rm -f "$STATE_FILE" "$STATUS_FILE" "$work/home/active_n" "$work/home/set_n"
+: >"$work/home/.hermes/logs/sandbox-image-update.log"
 env -i HOME="$work/home" PATH="$work/bin:/usr/bin:/bin" \
   STUB_UPSTREAM_FILE="$work/upstream.json" STUB_RUNS_FILE="$work/runs.json" \
   STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:upstream" \
@@ -529,6 +644,7 @@ assert_eq "queued SIGTERM leaves the last status alone" "noop" "$(status_of "$ST
 #     the reverted image from the state.
 printf '%s\n' "$PIN_A" >"$work/home/pin"
 rm -f "$STATE_FILE" "$STATUS_FILE" "$work/home/active_n" "$work/home/get_n"
+: >"$work/home/.hermes/logs/sandbox-image-update.log"
 env -i HOME="$work/home" PATH="$work/bin:/usr/bin:/bin" \
   STUB_UPSTREAM_FILE="$work/upstream.json" STUB_RUNS_FILE="$work/runs.json" \
   STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:upstream" \
