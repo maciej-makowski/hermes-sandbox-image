@@ -104,7 +104,7 @@ leaves no failed record: there is nothing to quarantine.
 | `SANDBOX_IMAGE_REF`, `SANDBOX_IMAGE_REPO` | Override the image and the repo |
 
 `tests/logic.sh` drives every result with stub `hermes`, `podman`, `systemctl` and
-`curl` on PATH and `HOME` in a temp dir, 89 assertions: noop, updated,
+`curl` on PATH and `HOME` in a temp dir, 101 assertions: noop, updated,
 self-check failure, rolled-back, failed, quarantine and its expiry, `TEST_REF`,
 `FORCE_REF`, a failing and an empty digest, a digest that is not sha256, the GHCR
 preflight (private package, unreachable registry), an empty pin, a config set
@@ -152,13 +152,18 @@ dispatch, possible gateway restart) is skipped unless `RUN_LIVE=1`.
 3. **`hermes` and `podman` on PATH.** The design assumes both; the script checks
    both and reports which is missing.
 4. **Dispatch auth.** The bearer travels to curl as a config on stdin, so it is
-   not in `argv`. The `.env` parser accepts `export NAME=`, quotes and CRLF.
-   The token is the first of `SANDBOX_IMAGE_DISPATCH_TOKEN`, `GH_TOKEN`,
-   `GITHUB_TOKEN` that is set: the upstream design wants a fine-grained PAT
-   scoped to one repository, but the box already carries the agent's GitHub
-   token with `repo` and `workflow` scope and push access to this repository, so
-   no new credential is required. Set the PAT when you want the narrower
-   credential; nothing else changes.
+   not in `argv`. The token is the first of `SANDBOX_IMAGE_DISPATCH_TOKEN`,
+   `GH_TOKEN`, `GITHUB_TOKEN` that holds a non-blank value after trimming, and
+   the log names which one was used. The `.env` parser accepts `export NAME=`,
+   quotes and CRLF.
+   The fallback exists because the box already carries the agent's GitHub token:
+   on 2026-12-05 that credential is account-wide (`repo`, `workflow`, `gist`,
+   `write:packages`), with push on every repository the agent can reach and
+   `push` on this one. Reusing it therefore widens what a dispatch can touch
+   compared with the design's fine-grained PAT scoped to one repository; the
+   narrow credential is the first choice when it exists, and setting it removes
+   the fallback path. A warning is logged when `~/.hermes/.env` is not mode
+   0600, since the file now matters more than it did.
 5. **Image-ID fallback** is allowed only for the hook runs. On the production
    path an empty repo digest is a failure, because a config ID is not pullable.
 6. **Quarantine expiry.** The design quarantines a failed digest until `latest`

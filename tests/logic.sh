@@ -190,6 +190,7 @@ run() { # run <pin> [env assignments...]
     STUB_UPSTREAM_FILE="$work/upstream.json" STUB_RUNS_FILE="$work/runs.json" \
     STUB_DIGEST_SEQ="sha256:aaaa" STUB_BASE_SEQ="sha256:upstream" \
     STUB_SELFCHECK=0 STUB_GATEWAY_SEQ="ok" WAIT_SECONDS=2 PULL_BACKOFF=0 PULL_TIMEOUT=5 \
+    DISPATCH_POLL=0 \
     "$@" "$target" >/dev/null 2>&1
   local rc=$?
   echo "$rc" >"$work/last_rc"
@@ -444,6 +445,42 @@ else
 fi
 assert_eq "missing token status" failed "$(status_of "$STATUS_FILE")"
 printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=stub-token\n' >"$ENV_FILE"
+
+# 16a. precedence: when several are set, the dedicated PAT wins and the log says so
+printf 'GH_TOKEN=gh-token\nGITHUB_TOKEN=gh-token2\nSANDBOX_IMAGE_DISPATCH_TOKEN=pat-token\n' >"$ENV_FILE"
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream"; then
+  ok "dispatch with three tokens set"
+else
+  no "dispatch with three tokens set failed (rc $(rc))"
+fi
+assert_grep "the dedicated PAT takes precedence" 'dispatch token: SANDBOX_IMAGE_DISPATCH_TOKEN' \
+  "$work/home/.hermes/logs/sandbox-image-update.log"
+printf 'GH_TOKEN=gh-token\nGITHUB_TOKEN=gh-token2\n' >"$ENV_FILE"
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream"; then
+  ok "dispatch with GH_TOKEN and GITHUB_TOKEN set"
+else
+  no "dispatch with two tokens set failed (rc $(rc))"
+fi
+assert_grep "GH_TOKEN beats GITHUB_TOKEN" 'dispatch token: GH_TOKEN' \
+  "$work/home/.hermes/logs/sandbox-image-update.log"
+
+# 16a2. a quoted blank or padded value is trimmed and skipped, not used as a token
+printf 'SANDBOX_IMAGE_DISPATCH_TOKEN="   "\nGH_TOKEN=  gh-token  \n' >"$ENV_FILE"
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream"; then
+  ok "a blank first token falls through to the next"
+else
+  no "a blank first token stopped the fallback (rc $(rc))"
+fi
+assert_grep "the fallback reached GH_TOKEN past the blank" 'dispatch token: GH_TOKEN' \
+  "$work/home/.hermes/logs/sandbox-image-update.log"
+
+# 16a3. a secrets file that is readable by others is called out in the log
+printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=pat-token\n' >"$ENV_FILE"
+chmod 644 "$ENV_FILE"
+run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream" || true
+assert_grep "a world-readable .env is warned about" 'is not mode 0600' \
+  "$work/home/.hermes/logs/sandbox-image-update.log"
+chmod 600 "$ENV_FILE"
 
 # 16b. with no dedicated PAT, the GitHub token the box already carries is used
 printf 'GH_TOKEN=gh-token\n' >"$ENV_FILE"

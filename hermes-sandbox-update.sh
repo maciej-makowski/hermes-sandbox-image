@@ -67,6 +67,7 @@ read_token() {
     raw=${raw#\"}
     raw=${raw%\'}
     raw=${raw#\'}
+    raw=$(printf '%s' "$raw" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
     if [ -n "$raw" ]; then
       TOKEN_SOURCE="$name"
       TOKEN="$raw"
@@ -270,6 +271,9 @@ else
       false
     fi
     echo "dispatch token: ${TOKEN_SOURCE}"
+    if [ "$(stat -c '%a' "$HOME/.hermes/.env" 2>/dev/null || echo 600)" != 600 ]; then
+      echo "warning: $HOME/.hermes/.env is not mode 0600"
+    fi
     dispatched_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     gh_api POST \
       "https://api.github.com/repos/${REPO}/actions/workflows/${WORKFLOW}/dispatches" \
