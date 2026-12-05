@@ -113,6 +113,7 @@ pin_changed=0
 live=0
 attempted_ref=""
 failed_ref=""
+switch_landed=0
 previous=""
 cid=""
 restore_previous() {
@@ -120,7 +121,11 @@ restore_previous() {
   if [ "$switched" = 1 ] && [ -n "$previous" ] && [ -n "$HERMES" ]; then
     if [ "$pin_changed" = 1 ]; then
       current_ref=$(read_pin || true)
-      if [ -n "$current_ref" ] && [ "$current_ref" = "$previous" ]; then
+      if [ -z "$current_ref" ] && [ "$switch_landed" = 0 ]; then
+        # The forward set never reported success and the pin cannot be read:
+        # record nothing rather than guess a digest that never went live.
+        :
+      elif [ -n "$current_ref" ] && [ "$current_ref" = "$previous" ]; then
         # The pin never moved, or an earlier pass already reverted it. Correct a
         # state that still claims the attempt; never mark a digest failed that
         # never went live.
@@ -138,6 +143,7 @@ restore_previous() {
         # Revert refused: record the pin that is really active and keep the good
         # image in `previous` so the operator has a rollback target.
         active_now=$(read_pin || true)
+        if [ -z "$active_now" ]; then active_now=$(state_field active || true); fi
         if [ -z "$active_now" ]; then active_now="${current_ref:-$attempted_ref}"; fi
         write_state "$active_now" "$previous" ""
       fi
@@ -152,6 +158,8 @@ remove_container() {
 status_now() { # status_now result [reason]
   local active extra=""
   active=$(read_pin || true)
+  if [ -z "$active" ]; then active=$(state_field active || true); fi
+  if [ -z "$active" ]; then active="$previous"; fi
   if [ "$1" = failed ] && [ -n "$failed_ref" ]; then
     extra=",\"failed\":\"$failed_ref\""
   fi
@@ -364,7 +372,11 @@ fi
 switched=1
 pin_changed=1
 attempted_ref="$pin_ref"
-hm config set terminal.docker_image "$pin_ref"
+if hm config set terminal.docker_image "$pin_ref"; then
+  switch_landed=1
+else
+  false
+fi
 write_state "$pin_ref" "$current" ""
 sc --user restart "$GATEWAY_UNIT" || true
 

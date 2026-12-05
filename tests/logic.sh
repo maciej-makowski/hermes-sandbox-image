@@ -358,9 +358,23 @@ assert_state "failed revert keeps the good image in previous" "d['previous'] == 
 # 13c. the revert is proven by the config command, not by a second read: a pin
 #      read that starts failing must not wipe the state.
 run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_GATEWAY_SEQ="fail|ok" \
-  STUB_PIN_EMPTY_FROM=3 || true
-assert_eq "revert with a failing later read keeps the pin" "$PIN_A" "$(current_pin)"
-assert_state "revert with a failing later read keeps a non-empty active" "d['active'] == '$PIN_A'"
+  STUB_PIN_EMPTY_FROM=2 || true
+assert_eq "revert with a failing read keeps the pin" "$PIN_A" "$(current_pin)"
+assert_state "revert with a failing read keeps a non-empty active" "d['active'] == '$PIN_A'"
+assert_state "revert with a failing read records the failed digest" "d.get('failed')"
+
+# 13d. a forward set that is refused, plus an unreadable pin: no digest is
+#      marked failed, because nothing went live.
+run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_SET_FAIL=1 STUB_PIN_EMPTY_FROM=2 || true
+assert_eq "refused set with an unreadable pin keeps the pin" "$PIN_A" "$(current_pin)"
+if python3 -c 'import json,os,sys; p=sys.argv[1]; sys.exit(0 if not os.path.exists(p) or not json.load(open(p)).get("failed") else 1)' \
+  "$STATE_FILE"; then
+  ok "refused set with an unreadable pin records no failed digest"
+else
+  no "a digest that never went live was recorded as failed"
+fi
+KEEP_STATE=1 run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" || true
+assert_eq "refused set with an unreadable pin does not quarantine" updated "$(status_of "$STATUS_FILE")"
 
 # 14. a failing pull fails the run after the retry loop
 if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_PULL_FAIL=1; then
