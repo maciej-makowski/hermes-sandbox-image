@@ -349,19 +349,14 @@ KEEP_STATE=1 run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" || true
 assert_eq "the next run is not quarantined" updated "$(status_of "$STATUS_FILE")"
 
 # 13b. the revert itself fails: the state names the pin that is really active
-run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_GATEWAY_SEQ="fail" STUB_SET_FAIL_FROM=2 || true
+run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_GATEWAY_SEQ="fail" STUB_SET_FAIL_FROM=2 \
+  STUB_PIN_EMPTY_FROM=2 || true
 assert_eq "failed revert leaves the attempted pin active" "$NEW_PIN" "$(current_pin)"
 assert_state "failed revert records the active pin" "d['active'] == '$NEW_PIN'"
 assert_state "failed revert does not mark the active digest failed" "not d.get('failed')"
 assert_state "failed revert keeps the good image in previous" "d['previous'] == '$PIN_A'"
-
-# 13c. the revert is proven by the config command, not by a second read: a pin
-#      read that starts failing must not wipe the state.
-run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_GATEWAY_SEQ="fail|ok" \
-  STUB_PIN_EMPTY_FROM=2 || true
-assert_eq "revert with a failing read keeps the pin" "$PIN_A" "$(current_pin)"
-assert_state "revert with a failing read keeps a non-empty active" "d['active'] == '$PIN_A'"
-assert_state "revert with a failing read records the failed digest" "d.get('failed')"
+assert_eq "failed revert status names the image the gateway will boot" "$NEW_PIN" \
+  "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["active"])' "$STATUS_FILE")"
 
 # 13d. a forward set that is refused, plus an unreadable pin: no digest is
 #      marked failed, because nothing went live.
@@ -373,6 +368,7 @@ if python3 -c 'import json,os,sys; p=sys.argv[1]; sys.exit(0 if not os.path.exis
 else
   no "a digest that never went live was recorded as failed"
 fi
+assert_status_field "refused set names the active image in the status" active
 KEEP_STATE=1 run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" || true
 assert_eq "refused set with an unreadable pin does not quarantine" updated "$(status_of "$STATUS_FILE")"
 

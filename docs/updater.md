@@ -102,7 +102,7 @@ leaves no failed record: there is nothing to quarantine.
 | `SANDBOX_IMAGE_REF`, `SANDBOX_IMAGE_REPO` | Override the image and the repo |
 
 `tests/logic.sh` drives every result with stub `hermes`, `podman`, `systemctl` and
-`curl` on PATH and `HOME` in a temp dir, 90 assertions: noop, updated,
+`curl` on PATH and `HOME` in a temp dir, 89 assertions: noop, updated,
 self-check failure, rolled-back, failed, quarantine and its expiry, `TEST_REF`,
 `FORCE_REF`, a failing and an empty digest, a digest that is not sha256, the GHCR
 preflight (private package, unreachable registry), an empty pin, a config set
@@ -110,9 +110,10 @@ that fails at the switch, a failing pull, the dispatch path (success, failed
 build, build still running, build that did not move the label, two runs where the
 newer success must win), a missing token, `SIGTERM` mid-poll, `SIGTERM` inside
 the switch's config set, `SIGTERM` inside the rollback's config set, and a
-`SIGTERM` while queued on the lock, a config set that never lands (which must
-stop short of quarantining a digest that never went live) and a revert that
-fails, with the state and the status asserted in each. It runs in CI.
+`SIGTERM` while queued on the lock, `SIGTERM` with a pin that stops being
+readable, a config set that never lands (which must stop short of quarantining a
+digest that never went live) and a revert that fails, with the state and the
+status asserted in each. It runs in CI.
 
 `tests/hooks.sh` runs on the box. It builds its fixtures from the locally present
 image (a tag of it, and a one-line build that removes
