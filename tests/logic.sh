@@ -38,7 +38,7 @@ assert_status_field() { # assert_status_field label field
   fi
 }
 
-mkdir -p "$work/bin" "$work/home/.hermes"
+mkdir -p "$work/bin" "$work/home/.hermes/logs"
 ENV_FILE="$work/home/.hermes/.env"
 printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=stub-token\n' >"$ENV_FILE"
 
@@ -46,7 +46,8 @@ printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=stub-token\n' >"$ENV_FILE"
 cat >"$work/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 all=$*
-cat >/dev/null 2>&1 || true
+cfg=$(cat 2>/dev/null || true)
+printf '%s' "$cfg" | sed -n 's/.*Bearer \(.*\)\"/\1/p' >"$HOME/seen_token"
 # The preflight asks for the status code with -w; nothing else does.
 case "$all" in
   *"-w"*) echo "${STUB_GHCR_CODE:-200}"; exit 0 ;;
@@ -164,6 +165,12 @@ case "$verb" in
     ;;
   restart) exit 0 ;;
 esac
+STUB
+
+cat >"$work/bin/stat" <<'STUB'
+#!/usr/bin/env bash
+if [ "${STUB_STAT_FAIL:-0}" = 1 ]; then exit 1; fi
+exec /usr/bin/stat "$@"
 STUB
 
 chmod +x "$work/bin/"*
@@ -475,6 +482,17 @@ fi
 assert_grep "the fallback reached GH_TOKEN past the blank" 'dispatch token: GH_TOKEN' \
   "$work/home/.hermes/logs/sandbox-image-update.log"
 
+# 16a2b. the value is trimmed before the quotes come off: `GH_TOKEN="abc" ` must
+#        reach curl as `abc`, not `abc"`.
+printf 'SANDBOX_IMAGE_DISPATCH_TOKEN="  pat-token  " \n' >"$ENV_FILE"
+run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream" || true
+assert_eq "quoted and padded value is clean" "pat-token" "$(cat "$work/home/seen_token")"
+
+# 16a2c. an inline comment after the value is not part of the token
+printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=pat-token # rotated 2026-12\n' >"$ENV_FILE"
+run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream" || true
+assert_eq "an inline comment is stripped" "pat-token" "$(cat "$work/home/seen_token")"
+
 # 16a3. a secrets file that is readable by others is called out in the log
 printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=pat-token\n' >"$ENV_FILE"
 chmod 644 "$ENV_FILE"
@@ -482,6 +500,13 @@ run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upst
 assert_grep "a world-readable .env is warned about" 'is mode 644, not 0600' \
   "$work/home/.hermes/logs/sandbox-image-update.log"
 chmod 600 "$ENV_FILE"
+
+# 16a3b. an unreadable mode is reported rather than treated as 0600
+printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=pat-token\n' >"$ENV_FILE"
+run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream" \
+  STUB_STAT_FAIL=1 || true
+assert_grep "an unreadable mode is warned about" 'cannot read the mode of' \
+  "$work/home/.hermes/logs/sandbox-image-update.log"
 
 # 16a4. at mode 0600 the warning is absent
 printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=pat-token\n' >"$ENV_FILE"

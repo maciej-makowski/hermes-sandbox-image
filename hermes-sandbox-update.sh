@@ -65,7 +65,8 @@ read_token() {
       "$HOME/.hermes/.env" 2>/dev/null | tr -d '\r' | tail -1 || true)
     # Trim, strip one pair of surrounding quotes, trim again: `"abc" ` and
     # ` "abc"` both end up as the token.
-    raw=$(printf '%s' "$raw" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    raw=$(printf '%s' "$raw" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+      -e 's/[[:space:]]#.*$//' -e 's/[[:space:]]*$//')
     raw=${raw%\"}
     raw=${raw#\"}
     raw=${raw%\'}
