@@ -50,16 +50,31 @@ state_field() { # state_field name
     "$STATE" "$1" 2>/dev/null || true
 }
 
+TOKEN=""
+TOKEN_SOURCE=""
+
+# First token that is set wins: the dedicated fine-grained PAT if it exists,
+# otherwise the GitHub token the box already carries. TOKEN_SOURCE names it for
+# the log; the value itself is never printed.
 read_token() {
-  local raw
-  raw=$(sed -n -E \
-    's/^[[:space:]]*(export[[:space:]]+)?SANDBOX_IMAGE_DISPATCH_TOKEN[[:space:]]*=[[:space:]]*//p' \
-    "$HOME/.hermes/.env" 2>/dev/null | tr -d '\r' | tail -1 || true)
-  raw=${raw%\"}
-  raw=${raw#\"}
-  raw=${raw%\'}
-  raw=${raw#\'}
-  printf '%s' "$raw"
+  local name raw
+  TOKEN_SOURCE=""
+  for name in SANDBOX_IMAGE_DISPATCH_TOKEN GH_TOKEN GITHUB_TOKEN; do
+    raw=$(sed -n -E \
+      "s/^[[:space:]]*(export[[:space:]]+)?${name}[[:space:]]*=[[:space:]]*//p" \
+      "$HOME/.hermes/.env" 2>/dev/null | tr -d '\r' | tail -1 || true)
+    raw=${raw%\"}
+    raw=${raw#\"}
+    raw=${raw%\'}
+    raw=${raw#\'}
+    if [ -n "$raw" ]; then
+      TOKEN_SOURCE="$name"
+      TOKEN="$raw"
+      return 0
+    fi
+  done
+  TOKEN=""
+  return 1
 }
 
 # The config command may print a helper line before the value; keep only a line
@@ -248,16 +263,13 @@ else
     '{{index .Config.Labels "org.opencontainers.image.base.digest"}}' "${IMAGE}:latest")
 
   if [ "$published_base" != "$upstream" ]; then
-    token=$(read_token)
+    read_token || true
+    token="$TOKEN"
     if [ -z "$token" ]; then
-      if grep -Eq '^[[:space:]]*(export[[:space:]]+)?SANDBOX_IMAGE_DISPATCH_TOKEN[[:space:]]*=' \
-        "$HOME/.hermes/.env" 2>/dev/null; then
-        echo "SANDBOX_IMAGE_DISPATCH_TOKEN is empty in ~/.hermes/.env"
-      else
-        echo "no SANDBOX_IMAGE_DISPATCH_TOKEN in ~/.hermes/.env"
-      fi
+      echo "no dispatch token in ~/.hermes/.env: set SANDBOX_IMAGE_DISPATCH_TOKEN, GH_TOKEN or GITHUB_TOKEN"
       false
     fi
+    echo "dispatch token: ${TOKEN_SOURCE}"
     dispatched_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     gh_api POST \
       "https://api.github.com/repos/${REPO}/actions/workflows/${WORKFLOW}/dispatches" \

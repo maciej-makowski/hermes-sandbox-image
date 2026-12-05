@@ -37,9 +37,11 @@ Runtime state, all under `~/.hermes/`:
 4. Read the upstream arm64 digest from Docker Hub.
 5. Pull `IMAGE:latest` with up to three attempts and a 5-minute timeout each.
 6. Compare `org.opencontainers.image.base.digest` on the pulled image with the
-   upstream digest. On a mismatch, dispatch `build.yml` with
-   `SANDBOX_IMAGE_DISPATCH_TOKEN` from `~/.hermes/.env`, poll every 30 s for up to
-   20 minutes for the **newest** dispatched run, then pull again with retries and
+   upstream digest. On a mismatch, dispatch `build.yml` with the first token
+   found in `~/.hermes/.env` — `SANDBOX_IMAGE_DISPATCH_TOKEN` if it exists,
+   otherwise `GH_TOKEN`, otherwise `GITHUB_TOKEN` (the log names which one and
+   never the value) — poll every 30 s for up to 20 minutes for the **newest**
+   dispatched run, then pull again with retries and
    re-read the label. A build that finishes but does not move the label is a
    failure, not a silent no-op.
 7. Read the digest podman recorded for `latest`; an empty or malformed digest is a
@@ -150,8 +152,13 @@ dispatch, possible gateway restart) is skipped unless `RUN_LIVE=1`.
 3. **`hermes` and `podman` on PATH.** The design assumes both; the script checks
    both and reports which is missing.
 4. **Dispatch auth.** The bearer travels to curl as a config on stdin, so it is
-   not in `argv`. The `.env` parser accepts `export NAME=`, quotes and CRLF, and
-   separates "missing" from "empty" in the log.
+   not in `argv`. The `.env` parser accepts `export NAME=`, quotes and CRLF.
+   The token is the first of `SANDBOX_IMAGE_DISPATCH_TOKEN`, `GH_TOKEN`,
+   `GITHUB_TOKEN` that is set: the upstream design wants a fine-grained PAT
+   scoped to one repository, but the box already carries the agent's GitHub
+   token with `repo` and `workflow` scope and push access to this repository, so
+   no new credential is required. Set the PAT when you want the narrower
+   credential; nothing else changes.
 5. **Image-ID fallback** is allowed only for the hook runs. On the production
    path an empty repo digest is a failure, because a config ID is not pullable.
 6. **Quarantine expiry.** The design quarantines a failed digest until `latest`

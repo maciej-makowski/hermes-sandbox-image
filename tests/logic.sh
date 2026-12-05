@@ -445,6 +445,34 @@ fi
 assert_eq "missing token status" failed "$(status_of "$STATUS_FILE")"
 printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=stub-token\n' >"$ENV_FILE"
 
+# 16b. with no dedicated PAT, the GitHub token the box already carries is used
+printf 'GH_TOKEN=gh-token\n' >"$ENV_FILE"
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream"; then
+  ok "dispatch works with GH_TOKEN alone"
+else
+  no "dispatch with GH_TOKEN alone failed (rc $(rc))"
+fi
+assert_grep "the log names the token source" 'dispatch token: GH_TOKEN' \
+  "$work/home/.hermes/logs/sandbox-image-update.log"
+
+# 16c. GITHUB_TOKEN is the next fallback, and no token at all is reported once
+printf 'GITHUB_TOKEN=gh-token2\n' >"$ENV_FILE"
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream"; then
+  ok "dispatch works with GITHUB_TOKEN alone"
+else
+  no "dispatch with GITHUB_TOKEN alone failed (rc $(rc))"
+fi
+printf 'OTHER=1\n' >"$ENV_FILE"
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream"; then
+  no "no token at all exited 0"
+else
+  ok "no token at all exits non-zero"
+fi
+assert_grep "no token message names all three variables" \
+  'set SANDBOX_IMAGE_DISPATCH_TOKEN, GH_TOKEN or GITHUB_TOKEN' \
+  "$work/home/.hermes/logs/sandbox-image-update.log"
+printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=stub-token\n' >"$ENV_FILE"
+
 # 17. SIGTERM mid-poll rolls the pin back and writes a status
 printf '%s\n' "$PIN_A" >"$work/home/pin"
 rm -f "$STATE_FILE" "$STATUS_FILE" "$work/home/active_n"
