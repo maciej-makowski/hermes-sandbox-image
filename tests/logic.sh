@@ -119,7 +119,10 @@ case "$*" in
     n=$(cat "$HOME/set_n" 2>/dev/null || echo 0)
     n=$((n + 1))
     echo "$n" >"$HOME/set_n"
-    if [ "${STUB_SET_FAIL:-0}" = 1 ] && [ ! -f "$HOME/set_failed" ]; then
+    if [ "${STUB_SET_FAIL_ALL:-0}" = 1 ] ||
+      { [ "${STUB_SET_FAIL:-0}" = 1 ] && [ ! -f "$HOME/set_failed" ]; } ||
+      { [ -n "${STUB_SET_FAIL_FROM:-}" ] && [ "$n" -ge "$STUB_SET_FAIL_FROM" ]; } ||
+      [ "${STUB_SET_FAIL_AT:-0}" = "$n" ]; then
       touch "$HOME/set_failed"
       echo "config set refused" >&2
       exit 1
@@ -326,6 +329,18 @@ else
 fi
 assert_eq "config set failure leaves the pin" "$PIN_A" "$(current_pin)"
 assert_status_field "config set failure status names the active image" active
+python3 -c 'import json,os,sys; p=sys.argv[1]; sys.exit(0 if not os.path.exists(p) or not json.load(open(p)).get("failed") else 1)' \
+  "$STATE_FILE" \
+  && ok "a config set that never landed records no failed digest" \
+  || no "a digest that never went live was recorded as failed"
+KEEP_STATE=1 run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" || true
+assert_eq "the next run is not quarantined" updated "$(status_of "$STATUS_FILE")"
+
+# 13b. the revert itself fails: the state names the pin that is really active
+run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_GATEWAY_SEQ="fail" STUB_SET_FAIL_FROM=2 || true
+assert_eq "failed revert leaves the attempted pin active" "$NEW_PIN" "$(current_pin)"
+assert_state "failed revert records the active pin" "d['active'] == '$NEW_PIN'"
+assert_state "failed revert does not mark the active digest failed" "not d.get('failed')"
 
 # 14. a failing pull fails the run after the retry loop
 if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_PULL_FAIL=1; then

@@ -115,18 +115,30 @@ attempted_ref=""
 previous=""
 cid=""
 restore_previous() {
-  local current_ref
+  local current_ref state_active
   if [ "$switched" = 1 ] && [ -n "$previous" ] && [ -n "$HERMES" ]; then
     if [ "$pin_changed" = 1 ]; then
       current_ref=$(read_pin || true)
       if [ "$current_ref" != "$previous" ]; then
         hm config set terminal.docker_image "$previous" >/dev/null 2>&1 || true
         sc --user restart "$GATEWAY_UNIT" >/dev/null 2>&1 || true
+        current_ref=$(read_pin || true)
+        if [ "$current_ref" = "$previous" ]; then
+          # Revert landed: the attempted digest failed, so the next run skips it.
+          write_state "$previous" "" "$attempted_ref"
+        else
+          # Revert did not land: record what the pin actually is and do not mark
+          # the digest failed, because it is the active one.
+          write_state "$current_ref" "" ""
+        fi
+      else
+        # The pin is already back at `previous`. Correct a state that still
+        # claims the attempt, and never quarantine a digest that never went live.
+        state_active=$(state_field active || true)
+        if [ -n "$attempted_ref" ] && [ "$state_active" = "$attempted_ref" ]; then
+          write_state "$previous" "" "$attempted_ref"
+        fi
       fi
-      # Always record the revert, even when the pin already is `previous`: the
-      # state must never name an image the pin does not point at, and the failed
-      # digest is what the next run quarantines.
-      if [ -n "$attempted_ref" ]; then write_state "$previous" "" "$attempted_ref"; fi
       pin_changed=0
     fi
     switched=0
@@ -363,8 +375,8 @@ done
 if [ "$ok" != 1 ]; then
   echo "gateway failed to start; rolling back to $previous"
   hm config set terminal.docker_image "$previous"
-  pin_changed=0
   write_state "$previous" "" "$pin_ref"
+  pin_changed=0
   switched=0
   sc --user restart "$GATEWAY_UNIT" || true
   ok=0
