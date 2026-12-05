@@ -25,7 +25,9 @@ Runtime state, all under `~/.hermes/`:
 
 ## One run
 
-1. Take the lock (up to 300 s) and redirect output to the log.
+1. Take the lock (up to 300 s) and redirect output to the log. The error traps
+   are installed before this, so a failure in the lock or log setup still writes
+   a status line.
 2. Locate `hermes` and `podman`; a missing binary is a `failed` status, not a
    silent exit.
 3. Preflight: ask GHCR for an anonymous pull token for the image. A 401 means the
@@ -95,13 +97,14 @@ reaches the gateway.
 | `SANDBOX_IMAGE_REF`, `SANDBOX_IMAGE_REPO` | Override the image and the repo |
 
 `tests/logic.sh` drives every result with stub `hermes`, `podman`, `systemctl` and
-`curl` on PATH and `HOME` in a temp dir, 60 assertions: noop, updated,
+`curl` on PATH and `HOME` in a temp dir, 67 assertions: noop, updated,
 self-check failure, rolled-back, failed, quarantine and its expiry, `TEST_REF`,
 `FORCE_REF`, a failing and an empty digest, a digest that is not sha256, the GHCR
 preflight (private package, unreachable registry), an empty pin, a config set
 that fails at the switch, a failing pull, the dispatch path (success, failed
-build, build still running, build that did not move the label), a missing token,
-and `SIGTERM` mid-poll. It runs in CI.
+build, build still running, build that did not move the label, two runs where the
+newer success must win), a missing token, and `SIGTERM` mid-poll with the state
+and the status both asserted. It runs in CI.
 
 `tests/hooks.sh` runs on the box. It builds its fixtures from the locally present
 image (a tag of it, and a one-line build that removes

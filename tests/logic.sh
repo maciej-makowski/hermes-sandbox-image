@@ -349,6 +349,9 @@ else
   ok "failed build exited non-zero"
 fi
 assert_eq "failed build leaves the pin" "$PIN_A" "$(current_pin)"
+assert_eq "failed build status" failed "$(status_of "$STATUS_FILE")"
+assert_grep "failed build is logged" 'build failed' \
+  "$work/home/.hermes/logs/sandbox-image-update.log"
 
 # 15c. the build never finishes inside the window: timeout, no pin change
 if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" \
@@ -361,6 +364,18 @@ fi
 assert_eq "build timeout leaves the pin" "$PIN_A" "$(current_pin)"
 assert_grep "build timeout logs the in-flight build" 'build still running' \
   "$work/home/.hermes/logs/sandbox-image-update.log"
+
+# 15c2. two dispatched runs in the window: the newest decides, not the oldest
+printf '%s\n' '{"workflow_runs":[{"status":"completed","conclusion":"failure","created_at":"2999-01-01T00:00:00Z"},{"status":"completed","conclusion":"success","created_at":"2999-01-02T00:00:00Z"}]}' \
+  >"$work/runs_multi.json"
+if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" \
+  STUB_BASE_SEQ="sha256:old|sha256:upstream" DISPATCH_POLL=0 \
+  STUB_RUNS_FILE="$work/runs_multi.json"; then
+  ok "newest dispatched run is the one polled"
+else
+  no "newest dispatched run was not polled (rc $(rc))"
+fi
+assert_eq "newest run pins the new digest" "$NEW_PIN" "$(current_pin)"
 
 # 15d. the build succeeds but latest did not move: failure, not a silent noop
 if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" \
@@ -398,6 +413,9 @@ kill -TERM "$pid" 2>/dev/null || true
 wait "$pid" 2>/dev/null || true
 assert_eq "SIGTERM restores the pin" "$PIN_A" "$(current_pin)"
 assert_eq "SIGTERM status" failed "$(status_of "$STATUS_FILE")"
+assert_state "SIGTERM state names the reverted pin" "d['active'] == '$PIN_A'"
+assert_state "SIGTERM state records the failed digest" "d.get('failed')"
+assert_status_field "SIGTERM status carries the failed ref" failed
 
 echo "== $pass passed, $fail failed"
 [ "$fail" = 0 ]

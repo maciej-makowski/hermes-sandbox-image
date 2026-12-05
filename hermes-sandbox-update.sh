@@ -31,16 +31,7 @@ DISPATCH_POLL="${DISPATCH_POLL:-30}"
 SYSTEMCTL_TIMEOUT="${SYSTEMCTL_TIMEOUT:-60}"
 HERMES_TIMEOUT="${HERMES_TIMEOUT:-30}"
 
-mkdir -p "$(dirname "$LOG")"
-exec 9>"$LOCK"
-if ! flock -w 300 9; then
-  echo "$(date -u +%FT%TZ) busy: another run holds the lock" >>"$LOG"
-  exit 0
-fi
-exec >>"$LOG" 2>&1
-
 now() { date -u +%FT%TZ; }
-echo "=== $(now) start"
 
 write_status() { printf '%s\n' "$1" >"$STATUS" || true; }
 
@@ -77,7 +68,7 @@ read_pin() {
   local value
   value=$(hm config get terminal.docker_image 2>/dev/null | tr -d '\r' |
     sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' |
-    grep -E '^[a-z0-9]([a-z0-9.-]*[a-z0-9])?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?(@sha256:[0-9a-f]{1,64})?$' |
+    grep -E '^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?(@sha256:[0-9a-f]{1,64})?$' |
     tail -1 || true)
   printf '%s' "$value"
 }
@@ -123,18 +114,22 @@ attempted_ref=""
 previous=""
 cid=""
 restore_previous() {
+  local current_ref
   if [ "$switched" = 1 ] && [ -n "$previous" ] && [ -n "$HERMES" ]; then
     if [ "$pin_changed" = 1 ]; then
-      hm config set terminal.docker_image "$previous" >/dev/null 2>&1 || true
-      if [ -n "$attempted_ref" ]; then write_state "$previous" "" "$attempted_ref"; fi
-      sc --user restart "$GATEWAY_UNIT" >/dev/null 2>&1 || true
+      current_ref=$(read_pin || true)
+      if [ "$current_ref" != "$previous" ]; then
+        hm config set terminal.docker_image "$previous" >/dev/null 2>&1 || true
+        if [ -n "$attempted_ref" ]; then write_state "$previous" "" "$attempted_ref"; fi
+        sc --user restart "$GATEWAY_UNIT" >/dev/null 2>&1 || true
+      fi
       pin_changed=0
     fi
     switched=0
   fi
 }
 remove_container() {
-  if [ -n "$cid" ]; then podman rm -f "$cid" >/dev/null 2>&1 || true; fi
+  if [ -n "$cid" ]; then timeout 60 podman rm -f "$cid" >/dev/null 2>&1 || true; fi
 }
 status_now() { # status_now result [reason]
   local active extra=""
@@ -167,6 +162,15 @@ trap on_err ERR
 trap on_signal TERM INT
 trap cleanup EXIT
 
+mkdir -p "$(dirname "$LOG")" || true
+exec 9>"$LOCK"
+if ! flock -w 300 9; then
+  echo "$(date -u +%FT%TZ) busy: another run holds the lock" >>"$LOG"
+  exit 0
+fi
+exec >>"$LOG" 2>&1
+echo "=== $(now) start"
+
 if [ -z "$HERMES" ]; then
   echo "hermes CLI not found on PATH"
   false
@@ -182,7 +186,8 @@ else
   # One clear failure beats three retried 401s: the package must answer
   # anonymously before anything else runs, and the message says which failure.
   code=$(curl -sS --max-time "$HTTP_TIMEOUT" -o /dev/null -w '%{http_code}' \
-    "https://ghcr.io/token?scope=repository:${IMAGE#ghcr.io/}:pull&service=ghcr.io" || echo 000)
+    "https://ghcr.io/token?scope=repository:${IMAGE#ghcr.io/}:pull&service=ghcr.io" || true)
+  code=${code:-000}
   case "$code" in
     200) ;;
     401 | 403) echo "GHCR package missing or not public: ${IMAGE}"; false ;;
@@ -304,7 +309,7 @@ try:
 except ValueError:
     print("yes")
     sys.exit(0)
-age = datetime.datetime.utcnow() - when
+age = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) - when
 print("yes" if age.days < days else "no")
 PY
 )
@@ -316,8 +321,8 @@ PY
   echo "quarantine expired, retrying $new"
 fi
 
-cid=$(podman run -d "$ref")
-podman exec -u pn "$cid" sandbox-selfcheck
+cid=$(timeout "$PULL_TIMEOUT" podman run -d "$ref")
+timeout "$PULL_TIMEOUT" podman exec -u pn "$cid" sandbox-selfcheck
 
 if [ -n "$TEST_REF" ]; then
   write_status "{\"result\":\"self-check-ok\",\"digest\":\"$new\",\"at\":\"$(now)\"}"
@@ -332,9 +337,9 @@ else
   pin_ref=$(pin_ref_for "$new")
 fi
 switched=1
+pin_changed=1
 attempted_ref="$pin_ref"
 hm config set terminal.docker_image "$pin_ref"
-pin_changed=1
 write_state "$pin_ref" "$current" ""
 sc --user restart "$GATEWAY_UNIT" || true
 
