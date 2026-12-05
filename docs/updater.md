@@ -102,7 +102,7 @@ leaves no failed record: there is nothing to quarantine.
 | `SANDBOX_IMAGE_REF`, `SANDBOX_IMAGE_REPO` | Override the image and the repo |
 
 `tests/logic.sh` drives every result with stub `hermes`, `podman`, `systemctl` and
-`curl` on PATH and `HOME` in a temp dir, 83 assertions: noop, updated,
+`curl` on PATH and `HOME` in a temp dir, 90 assertions: noop, updated,
 self-check failure, rolled-back, failed, quarantine and its expiry, `TEST_REF`,
 `FORCE_REF`, a failing and an empty digest, a digest that is not sha256, the GHCR
 preflight (private package, unreachable registry), an empty pin, a config set

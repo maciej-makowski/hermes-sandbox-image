@@ -528,5 +528,26 @@ kill -TERM "$lockpid" 2>/dev/null || true
 wait "$lockpid" 2>/dev/null || true
 assert_eq "queued SIGTERM leaves the last status alone" "noop" "$(status_of "$STATUS_FILE")"
 
+# 21. SIGTERM mid-poll with a pin that stops being readable: the switch is
+#     already landed, so the revert must still happen and the status must name
+#     the reverted image from the state.
+printf '%s\n' "$PIN_A" >"$work/home/pin"
+rm -f "$STATE_FILE" "$STATUS_FILE" "$work/home/active_n" "$work/home/get_n"
+env -i HOME="$work/home" PATH="$work/bin:/usr/bin:/bin" \
+  STUB_UPSTREAM_FILE="$work/upstream.json" STUB_RUNS_FILE="$work/runs.json" \
+  STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:upstream" \
+  STUB_SELFCHECK=0 STUB_GATEWAY_SEQ="fail" WAIT_SECONDS=1000 PULL_BACKOFF=0 \
+  STUB_PIN_EMPTY_FROM=2 "$target" >/dev/null 2>&1 &
+pid=$!
+for _ in $(seq 1 200); do
+  grep -q bbbb "$work/home/pin" 2>/dev/null && break
+  sleep 0.1
+done
+kill -TERM "$pid" 2>/dev/null || true
+wait "$pid" 2>/dev/null || true
+assert_eq "SIGTERM with unreadable pin still reverts" "$PIN_A" "$(current_pin)"
+assert_state "SIGTERM with unreadable pin records the revert" "d['active'] == '$PIN_A'"
+assert_status_field "SIGTERM with unreadable pin names the active image in the status" active
+
 echo "== $pass passed, $fail failed"
 [ "$fail" = 0 ]
