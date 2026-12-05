@@ -134,11 +134,17 @@ dispatch, possible gateway restart) is skipped unless `RUN_LIVE=1`.
 ## Recorded deviations from the design doc
 
 1. **Pin basis.** The pin is `IMAGE@<digest>` where the digest is the one podman
-   records for the pulled `latest`. The phase-1 pin on the box is the arm64 child
-   manifest of an earlier build (`sha256:c08aece9…`, child of `date-20261130`),
-   so the first run after install may see a different value and switch once. The
-   run logs `current=` and `new=` so the outcome is visible; `.Digest` and
-   `.RepoDigests` are both readable on the box if the basis ever needs settling.
+   records for the pulled `latest`. Settled on the box 2026-12-05: `podman image
+   inspect --format '{{.Digest}}'` returns the **arm64 child manifest** digest,
+   while `podman images --digests` prints the index digest, so the pin is
+   platform-precise and every run compares like for like. The first run moved the
+   pin from the old child (`sha256:c08aece9…`, `date-20261130`, slopervisor) to
+   the new child (`sha256:ff6ed8ad…`, `date-20261205`), logging `current=…` and
+   `new=…`. Both sides of the comparison come from `.Digest`, so while `latest`
+   still points at that image the next run sees equal values and reports `noop`
+   rather than switching again; a moved `latest` is the normal `updated` path.
+   `hermes config get`/`set` accept the digest ref unchanged (design §8 item 2
+   answered yes).
 2. **Lock.** Not in the design. Without it two runs race the state file and the
    pin. The wait is bounded and contention is logged.
 3. **`hermes` and `podman` on PATH.** The design assumes both; the script checks
