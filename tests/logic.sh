@@ -186,6 +186,7 @@ run() { # run <pin> [env assignments...]
   printf '%s\n' "$pin" >"$work/home/pin"
   if [ "${KEEP_STATE:-0}" = 0 ]; then rm -f "$STATE_FILE"; fi
   rm -f "$STATUS_FILE" "$work/home/active_n" "$work/home/base_n" "$work/home/digest_n" "$work/home/set_failed" "$work/home/set_n" "$work/home/get_n"
+  : >"$work/home/.hermes/logs/sandbox-image-update.log"
   env -i HOME="$work/home" PATH="$work/bin:/usr/bin:/bin" \
     STUB_UPSTREAM_FILE="$work/upstream.json" STUB_RUNS_FILE="$work/runs.json" \
     STUB_DIGEST_SEQ="sha256:aaaa" STUB_BASE_SEQ="sha256:upstream" \
@@ -478,9 +479,30 @@ assert_grep "the fallback reached GH_TOKEN past the blank" 'dispatch token: GH_T
 printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=pat-token\n' >"$ENV_FILE"
 chmod 644 "$ENV_FILE"
 run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream" || true
-assert_grep "a world-readable .env is warned about" 'is not mode 0600' \
+assert_grep "a world-readable .env is warned about" 'is mode 644, not 0600' \
   "$work/home/.hermes/logs/sandbox-image-update.log"
 chmod 600 "$ENV_FILE"
+
+# 16a4. at mode 0600 the warning is absent
+printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=pat-token\n' >"$ENV_FILE"
+chmod 600 "$ENV_FILE"
+run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream" || true
+if grep -q 'is mode \|is not mode 0600' "$work/home/.hermes/logs/sandbox-image-update.log"; then
+  no "a 0600 secrets file still produced a mode warning"
+else
+  ok "no mode warning at 0600"
+fi
+
+# 16a5. the token value never reaches the log or the status file
+printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=distinctive-token-value-9f3a\n' >"$ENV_FILE"
+run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:old|sha256:upstream" || true
+if grep -qF 'distinctive-token-value-9f3a' "$work/home/.hermes/logs/sandbox-image-update.log" \
+  "$STATUS_FILE" 2>/dev/null; then
+  no "the token value appears in the log or the status file"
+else
+  ok "the token value never reaches the log or the status file"
+fi
+printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=stub-token\n' >"$ENV_FILE"
 
 # 16b. with no dedicated PAT, the GitHub token the box already carries is used
 printf 'GH_TOKEN=gh-token\n' >"$ENV_FILE"
@@ -513,6 +535,7 @@ printf 'SANDBOX_IMAGE_DISPATCH_TOKEN=stub-token\n' >"$ENV_FILE"
 # 17. SIGTERM mid-poll rolls the pin back and writes a status
 printf '%s\n' "$PIN_A" >"$work/home/pin"
 rm -f "$STATE_FILE" "$STATUS_FILE" "$work/home/active_n"
+: >"$work/home/.hermes/logs/sandbox-image-update.log"
 env -i HOME="$work/home" PATH="$work/bin:/usr/bin:/bin" \
   STUB_UPSTREAM_FILE="$work/upstream.json" STUB_RUNS_FILE="$work/runs.json" \
   STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:upstream" \
@@ -535,6 +558,7 @@ assert_status_field "SIGTERM status carries the failed ref" failed
 #     names it, even though the switch never returned.
 printf '%s\n' "$PIN_A" >"$work/home/pin"
 rm -f "$STATE_FILE" "$STATUS_FILE" "$work/home/active_n" "$work/home/set_n"
+: >"$work/home/.hermes/logs/sandbox-image-update.log"
 env -i HOME="$work/home" PATH="$work/bin:/usr/bin:/bin" \
   STUB_UPSTREAM_FILE="$work/upstream.json" STUB_RUNS_FILE="$work/runs.json" \
   STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:upstream" \
@@ -555,6 +579,7 @@ assert_status_field "SIGTERM inside the config set carries the failed ref" faile
 #     pin and keep the failed digest, so the next run quarantines it.
 printf '%s\n' "$PIN_A" >"$work/home/pin"
 rm -f "$STATE_FILE" "$STATUS_FILE" "$work/home/active_n" "$work/home/set_n"
+: >"$work/home/.hermes/logs/sandbox-image-update.log"
 env -i HOME="$work/home" PATH="$work/bin:/usr/bin:/bin" \
   STUB_UPSTREAM_FILE="$work/upstream.json" STUB_RUNS_FILE="$work/runs.json" \
   STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:upstream" \
@@ -594,6 +619,7 @@ assert_eq "queued SIGTERM leaves the last status alone" "noop" "$(status_of "$ST
 #     the reverted image from the state.
 printf '%s\n' "$PIN_A" >"$work/home/pin"
 rm -f "$STATE_FILE" "$STATUS_FILE" "$work/home/active_n" "$work/home/get_n"
+: >"$work/home/.hermes/logs/sandbox-image-update.log"
 env -i HOME="$work/home" PATH="$work/bin:/usr/bin:/bin" \
   STUB_UPSTREAM_FILE="$work/upstream.json" STUB_RUNS_FILE="$work/runs.json" \
   STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:upstream" \

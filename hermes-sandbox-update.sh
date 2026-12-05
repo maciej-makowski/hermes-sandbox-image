@@ -63,6 +63,9 @@ read_token() {
     raw=$(sed -n -E \
       "s/^[[:space:]]*(export[[:space:]]+)?${name}[[:space:]]*=[[:space:]]*//p" \
       "$HOME/.hermes/.env" 2>/dev/null | tr -d '\r' | tail -1 || true)
+    # Trim, strip one pair of surrounding quotes, trim again: `"abc" ` and
+    # ` "abc"` both end up as the token.
+    raw=$(printf '%s' "$raw" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
     raw=${raw%\"}
     raw=${raw#\"}
     raw=${raw%\'}
@@ -271,8 +274,11 @@ else
       false
     fi
     echo "dispatch token: ${TOKEN_SOURCE}"
-    if [ "$(stat -c '%a' "$HOME/.hermes/.env" 2>/dev/null || echo 600)" != 600 ]; then
-      echo "warning: $HOME/.hermes/.env is not mode 0600"
+    env_mode=$(stat -c '%a' "$HOME/.hermes/.env" 2>/dev/null || true)
+    if [ -z "$env_mode" ]; then
+      echo "warning: cannot read the mode of $HOME/.hermes/.env"
+    elif [ "$env_mode" != 600 ]; then
+      echo "warning: $HOME/.hermes/.env is mode $env_mode, not 0600"
     fi
     dispatched_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     gh_api POST \

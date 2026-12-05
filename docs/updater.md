@@ -104,13 +104,15 @@ leaves no failed record: there is nothing to quarantine.
 | `SANDBOX_IMAGE_REF`, `SANDBOX_IMAGE_REPO` | Override the image and the repo |
 
 `tests/logic.sh` drives every result with stub `hermes`, `podman`, `systemctl` and
-`curl` on PATH and `HOME` in a temp dir, 101 assertions: noop, updated,
+`curl` on PATH and `HOME` in a temp dir, 103 assertions: noop, updated,
 self-check failure, rolled-back, failed, quarantine and its expiry, `TEST_REF`,
 `FORCE_REF`, a failing and an empty digest, a digest that is not sha256, the GHCR
 preflight (private package, unreachable registry), an empty pin, a config set
 that fails at the switch, a failing pull, the dispatch path (success, failed
 build, build still running, build that did not move the label, two runs where the
-newer success must win), a missing token, `SIGTERM` mid-poll, `SIGTERM` inside
+newer success must win), the token precedence and its blank-value fall-through, a
+token that never appears in the log or the status file, the 0600 warning and its
+absence, a missing token, `SIGTERM` mid-poll, `SIGTERM` inside
 the switch's config set, `SIGTERM` inside the rollback's config set, and a
 `SIGTERM` while queued on the lock, `SIGTERM` with a pin that stops being
 readable, a config set that never lands (which must stop short of quarantining a
