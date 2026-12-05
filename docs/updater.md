@@ -25,9 +25,10 @@ Runtime state, all under `~/.hermes/`:
 
 ## One run
 
-1. Take the lock (up to 300 s) and redirect output to the log. The error traps
-   are installed before this, so a failure in the lock or log setup still writes
-   a status line.
+1. Take the lock (up to 300 s) and redirect output to the log. The traps are
+   installed before this, but nothing writes a status until the lock is held and
+   the log is open: a run that dies while queued must not overwrite the last good
+   status with `failed`.
 2. Locate `hermes` and `podman`; a missing binary is a `failed` status, not a
    silent exit.
 3. Preflight: ask GHCR for an anonymous pull token for the image. A 401 means the
@@ -91,20 +92,22 @@ reaches the gateway.
 | `GATEWAY_UNIT` | Unit the restart and the poll use; point it at a unit that never activates to exercise the rollback |
 | `WAIT_SECONDS` | Length of the two poll loops |
 | `PULL_BACKOFF` | Seconds between pull retries (0 in tests) |
-| `PULL_TIMEOUT`, `HTTP_TIMEOUT`, `SYSTEMCTL_TIMEOUT`, `HERMES_TIMEOUT` | Per-call limits; no call can hold the lock forever |
+| `PULL_TIMEOUT`, `HTTP_TIMEOUT`, `SYSTEMCTL_TIMEOUT`, `HERMES_TIMEOUT` | Per-call limits; every podman, curl, systemctl and hermes call is bounded, so no call can hold the lock |
 | `DISPATCH_TRIES`, `DISPATCH_POLL` | Dispatch polling: 40 tries 30 s apart (20 minutes) by default |
 | `QUARANTINE_DAYS` | How long a failed digest is skipped |
 | `SANDBOX_IMAGE_REF`, `SANDBOX_IMAGE_REPO` | Override the image and the repo |
 
 `tests/logic.sh` drives every result with stub `hermes`, `podman`, `systemctl` and
-`curl` on PATH and `HOME` in a temp dir, 67 assertions: noop, updated,
+`curl` on PATH and `HOME` in a temp dir, 74 assertions: noop, updated,
 self-check failure, rolled-back, failed, quarantine and its expiry, `TEST_REF`,
 `FORCE_REF`, a failing and an empty digest, a digest that is not sha256, the GHCR
 preflight (private package, unreachable registry), an empty pin, a config set
 that fails at the switch, a failing pull, the dispatch path (success, failed
 build, build still running, build that did not move the label, two runs where the
-newer success must win), a missing token, and `SIGTERM` mid-poll with the state
-and the status both asserted. It runs in CI.
+newer success must win), a missing token, `SIGTERM` mid-poll, `SIGTERM` inside
+the switch's config set, `SIGTERM` inside the rollback's config set, and a
+`SIGTERM` while queued on the lock, with the state and the status asserted in
+each. It runs in CI.
 
 `tests/hooks.sh` runs on the box. It builds its fixtures from the locally present
 image (a tag of it, and a one-line build that removes

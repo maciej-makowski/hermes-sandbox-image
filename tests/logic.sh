@@ -116,12 +116,16 @@ case "$*" in
     cat "$HOME/pin"
     ;;
   "config set terminal.docker_image "*)
+    n=$(cat "$HOME/set_n" 2>/dev/null || echo 0)
+    n=$((n + 1))
+    echo "$n" >"$HOME/set_n"
     if [ "${STUB_SET_FAIL:-0}" = 1 ] && [ ! -f "$HOME/set_failed" ]; then
       touch "$HOME/set_failed"
       echo "config set refused" >&2
       exit 1
     fi
     printf '%s\n' "${4}" >"$HOME/pin"
+    if [ "${STUB_SET_HANG_AT:-0}" = "$n" ]; then sleep 30; fi
     ;;
   *) echo "unexpected hermes call: $*" >&2; exit 9 ;;
 esac
@@ -174,7 +178,7 @@ run() { # run <pin> [env assignments...]
   shift
   printf '%s\n' "$pin" >"$work/home/pin"
   if [ "${KEEP_STATE:-0}" = 0 ]; then rm -f "$STATE_FILE"; fi
-  rm -f "$STATUS_FILE" "$work/home/active_n" "$work/home/base_n" "$work/home/digest_n" "$work/home/set_failed"
+  rm -f "$STATUS_FILE" "$work/home/active_n" "$work/home/base_n" "$work/home/digest_n" "$work/home/set_failed" "$work/home/set_n"
   env -i HOME="$work/home" PATH="$work/bin:/usr/bin:/bin" \
     STUB_UPSTREAM_FILE="$work/upstream.json" STUB_RUNS_FILE="$work/runs.json" \
     STUB_DIGEST_SEQ="sha256:aaaa" STUB_BASE_SEQ="sha256:upstream" \
@@ -416,6 +420,64 @@ assert_eq "SIGTERM status" failed "$(status_of "$STATUS_FILE")"
 assert_state "SIGTERM state names the reverted pin" "d['active'] == '$PIN_A'"
 assert_state "SIGTERM state records the failed digest" "d.get('failed')"
 assert_status_field "SIGTERM status carries the failed ref" failed
+
+# 18. SIGTERM inside the switch's config set: the pin is reverted and the state
+#     names it, even though the switch never returned.
+printf '%s\n' "$PIN_A" >"$work/home/pin"
+rm -f "$STATE_FILE" "$STATUS_FILE" "$work/home/active_n" "$work/home/set_n"
+env -i HOME="$work/home" PATH="$work/bin:/usr/bin:/bin" \
+  STUB_UPSTREAM_FILE="$work/upstream.json" STUB_RUNS_FILE="$work/runs.json" \
+  STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:upstream" \
+  STUB_SELFCHECK=0 STUB_GATEWAY_SEQ="ok" WAIT_SECONDS=2 PULL_BACKOFF=0 \
+  STUB_SET_HANG_AT=1 "$target" >/dev/null 2>&1 &
+pid=$!
+for _ in $(seq 1 200); do
+  grep -q bbbb "$work/home/pin" 2>/dev/null && break
+  sleep 0.1
+done
+kill -TERM "$pid" 2>/dev/null || true
+wait "$pid" 2>/dev/null || true
+assert_eq "SIGTERM inside the config set restores the pin" "$PIN_A" "$(current_pin)"
+assert_state "SIGTERM inside the config set writes a coherent state" "d['active'] == '$PIN_A'"
+assert_status_field "SIGTERM inside the config set carries the failed ref" failed
+
+# 19. SIGTERM inside the ROLLBACK's config set: the state must name the reverted
+#     pin and keep the failed digest, so the next run quarantines it.
+printf '%s\n' "$PIN_A" >"$work/home/pin"
+rm -f "$STATE_FILE" "$STATUS_FILE" "$work/home/active_n" "$work/home/set_n"
+env -i HOME="$work/home" PATH="$work/bin:/usr/bin:/bin" \
+  STUB_UPSTREAM_FILE="$work/upstream.json" STUB_RUNS_FILE="$work/runs.json" \
+  STUB_DIGEST_SEQ="sha256:bbbb" STUB_BASE_SEQ="sha256:upstream" \
+  STUB_SELFCHECK=0 STUB_GATEWAY_SEQ="fail" WAIT_SECONDS=2 PULL_BACKOFF=0 \
+  STUB_SET_HANG_AT=2 "$target" >/dev/null 2>&1 &
+pid=$!
+for _ in $(seq 1 200); do
+  [ "$(cat "$work/home/pin")" = "$PIN_A" ] && [ -f "$STATE_FILE" ] && break
+  sleep 0.1
+done
+kill -TERM "$pid" 2>/dev/null || true
+wait "$pid" 2>/dev/null || true
+assert_eq "SIGTERM inside the rollback keeps the previous pin" "$PIN_A" "$(current_pin)"
+assert_state "SIGTERM inside the rollback names the reverted pin" "d['active'] == '$PIN_A'"
+assert_state "SIGTERM inside the rollback keeps the failed digest" "d.get('failed')"
+
+# 20. A SIGTERM while queued on the lock must not touch the last good status.
+printf '%s\n' '{"result":"noop","active":"sentinel"}' >"$STATUS_FILE"
+lockfile="$work/home/.hermes/sandbox-image.lock"
+flock "$lockfile" -c 'sleep 15' &
+lockpid=$!
+sleep 0.5
+printf '%s\n' "$PIN_A" >"$work/home/pin"
+env -i HOME="$work/home" PATH="$work/bin:/usr/bin:/bin" \
+  STUB_UPSTREAM_FILE="$work/upstream.json" STUB_RUNS_FILE="$work/runs.json" \
+  "$target" >/dev/null 2>&1 &
+pid=$!
+sleep 1
+kill -TERM "$pid" 2>/dev/null || true
+wait "$pid" 2>/dev/null || true
+kill -TERM "$lockpid" 2>/dev/null || true
+wait "$lockpid" 2>/dev/null || true
+assert_eq "queued SIGTERM leaves the last status alone" "noop" "$(status_of "$STATUS_FILE")"
 
 echo "== $pass passed, $fail failed"
 [ "$fail" = 0 ]

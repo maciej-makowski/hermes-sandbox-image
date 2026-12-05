@@ -77,9 +77,9 @@ read_pin() {
 # has no repo digest, so the image ID stands in there only.
 image_digest() {
   local ref="$1" digest
-  digest=$(podman image inspect --format '{{.Digest}}' "$ref") || return 1
+  digest=$(timeout "$PULL_TIMEOUT" podman image inspect --format '{{.Digest}}' "$ref") || return 1
   if [ -z "$digest" ] && { [ -n "$TEST_REF" ] || [ -n "$FORCE_REF" ]; }; then
-    digest=$(podman image inspect --format '{{.Id}}' "$ref") || return 1
+    digest=$(timeout "$PULL_TIMEOUT" podman image inspect --format '{{.Id}}' "$ref") || return 1
   fi
   [ -n "$digest" ] || return 1
   printf '%s' "$digest"
@@ -110,6 +110,7 @@ hm() { timeout "$HERMES_TIMEOUT" "$HERMES" "$@"; }
 
 switched=0
 pin_changed=0
+live=0
 attempted_ref=""
 previous=""
 cid=""
@@ -120,9 +121,12 @@ restore_previous() {
       current_ref=$(read_pin || true)
       if [ "$current_ref" != "$previous" ]; then
         hm config set terminal.docker_image "$previous" >/dev/null 2>&1 || true
-        if [ -n "$attempted_ref" ]; then write_state "$previous" "" "$attempted_ref"; fi
         sc --user restart "$GATEWAY_UNIT" >/dev/null 2>&1 || true
       fi
+      # Always record the revert, even when the pin already is `previous`: the
+      # state must never name an image the pin does not point at, and the failed
+      # digest is what the next run quarantines.
+      if [ -n "$attempted_ref" ]; then write_state "$previous" "" "$attempted_ref"; fi
       pin_changed=0
     fi
     switched=0
@@ -142,16 +146,22 @@ status_now() { # status_now result [reason]
 }
 on_err() {
   local rc=$?
-  echo "$(now) error rc=$rc"
-  restore_previous
-  status_now failed ""
+  if [ "$live" = 1 ]; then
+    echo "$(now) error rc=$rc"
+    restore_previous
+    status_now failed ""
+  else
+    echo "failed before the run started: rc=$rc" >&2
+  fi
   exit "$rc"
 }
 on_signal() {
-  echo "$(now) interrupted by a signal"
-  restore_previous
-  remove_container
-  status_now failed interrupted
+  if [ "$live" = 1 ]; then
+    echo "$(now) interrupted by a signal"
+    restore_previous
+    remove_container
+    status_now failed interrupted
+  fi
   exit 1
 }
 cleanup() {
@@ -169,6 +179,7 @@ if ! flock -w 300 9; then
   exit 0
 fi
 exec >>"$LOG" 2>&1
+live=1
 echo "=== $(now) start"
 
 if [ -z "$HERMES" ]; then
@@ -211,7 +222,7 @@ else
   done
   [ "$pulled" = 1 ]
 
-  published_base=$(podman image inspect --format \
+  published_base=$(timeout "$PULL_TIMEOUT" podman image inspect --format \
     '{{index .Config.Labels "org.opencontainers.image.base.digest"}}' "${IMAGE}:latest")
 
   if [ "$published_base" != "$upstream" ]; then
@@ -259,7 +270,7 @@ print("none:none" if r is None else r["status"]+":"+str(r["conclusion"]))' "$dis
       [ "$i" -lt 3 ] && sleep $((i * PULL_BACKOFF))
     done
     [ "$pulled" = 1 ]
-    published_base=$(podman image inspect --format \
+    published_base=$(timeout "$PULL_TIMEOUT" podman image inspect --format \
       '{{index .Config.Labels "org.opencontainers.image.base.digest"}}' "${IMAGE}:latest")
     if [ "$published_base" != "$upstream" ]; then
       echo "build finished but latest still carries ${published_base}, expected ${upstream}"
