@@ -111,7 +111,11 @@ cat >"$work/bin/hermes" <<'STUB'
 #!/usr/bin/env bash
 case "$*" in
   "config get terminal.docker_image")
+    g=$(cat "$HOME/get_n" 2>/dev/null || echo 0)
+    g=$((g + 1))
+    echo "$g" >"$HOME/get_n"
     if [ "${STUB_PIN_EMPTY:-0}" = 1 ]; then exit 0; fi
+    if [ -n "${STUB_PIN_EMPTY_FROM:-}" ] && [ "$g" -ge "$STUB_PIN_EMPTY_FROM" ]; then exit 0; fi
     echo "  Command helper: applied 8 secrets"
     cat "$HOME/pin"
     ;;
@@ -181,7 +185,7 @@ run() { # run <pin> [env assignments...]
   shift
   printf '%s\n' "$pin" >"$work/home/pin"
   if [ "${KEEP_STATE:-0}" = 0 ]; then rm -f "$STATE_FILE"; fi
-  rm -f "$STATUS_FILE" "$work/home/active_n" "$work/home/base_n" "$work/home/digest_n" "$work/home/set_failed" "$work/home/set_n"
+  rm -f "$STATUS_FILE" "$work/home/active_n" "$work/home/base_n" "$work/home/digest_n" "$work/home/set_failed" "$work/home/set_n" "$work/home/get_n"
   env -i HOME="$work/home" PATH="$work/bin:/usr/bin:/bin" \
     STUB_UPSTREAM_FILE="$work/upstream.json" STUB_RUNS_FILE="$work/runs.json" \
     STUB_DIGEST_SEQ="sha256:aaaa" STUB_BASE_SEQ="sha256:upstream" \
@@ -329,6 +333,12 @@ else
 fi
 assert_eq "config set failure leaves the pin" "$PIN_A" "$(current_pin)"
 assert_status_field "config set failure status names the active image" active
+if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if not d.get("failed") else 1)' \
+  "$STATUS_FILE"; then
+  ok "config set failure status names no failed digest"
+else
+  no "config set failure status claims a failed digest that never went live"
+fi
 if python3 -c 'import json,os,sys; p=sys.argv[1]; sys.exit(0 if not os.path.exists(p) or not json.load(open(p)).get("failed") else 1)' \
   "$STATE_FILE"; then
   ok "a config set that never landed records no failed digest"
@@ -343,6 +353,14 @@ run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_GATEWAY_SEQ="fail" STUB_SET_FAIL
 assert_eq "failed revert leaves the attempted pin active" "$NEW_PIN" "$(current_pin)"
 assert_state "failed revert records the active pin" "d['active'] == '$NEW_PIN'"
 assert_state "failed revert does not mark the active digest failed" "not d.get('failed')"
+assert_state "failed revert keeps the good image in previous" "d['previous'] == '$PIN_A'"
+
+# 13c. the revert is proven by the config command, not by a second read: a pin
+#      read that starts failing must not wipe the state.
+run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_GATEWAY_SEQ="fail|ok" \
+  STUB_PIN_EMPTY_FROM=3 || true
+assert_eq "revert with a failing later read keeps the pin" "$PIN_A" "$(current_pin)"
+assert_state "revert with a failing later read keeps a non-empty active" "d['active'] == '$PIN_A'"
 
 # 14. a failing pull fails the run after the retry loop
 if run "$PIN_A" STUB_DIGEST_SEQ="sha256:bbbb" STUB_PULL_FAIL=1; then

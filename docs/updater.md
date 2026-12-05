@@ -79,9 +79,13 @@ reaches the gateway.
 | `noop` | `active` | The pin already is the published image |
 | `updated` | `active`, `previous` | Switched and the gateway came back |
 | `rolled-back` | `active`, `failed` | Switched, gateway did not come up, previous pin restored and running |
-| `failed` | `active`, plus `failed` when a switch happened, `reason` when interrupted | No switch, or a post-switch failure that was reverted |
+| `failed` | `active`, plus `failed` when a switch was reverted, `reason` when interrupted | No switch, or a post-switch failure that was reverted |
 | `quarantined` | `digest` | This digest failed the gateway check within `QUARANTINE_DAYS` |
 | `self-check-ok` | `digest` | `TEST_REF` hook: the fixture's self-check passed, no config change |
+
+A digest is only recorded as failed when the pin actually moved to it and the
+revert landed. A config set that never applied, or a revert that was refused,
+leaves no failed record: there is nothing to quarantine.
 
 ## Test hooks
 
@@ -98,7 +102,7 @@ reaches the gateway.
 | `SANDBOX_IMAGE_REF`, `SANDBOX_IMAGE_REPO` | Override the image and the repo |
 
 `tests/logic.sh` drives every result with stub `hermes`, `podman`, `systemctl` and
-`curl` on PATH and `HOME` in a temp dir, 79 assertions: noop, updated,
+`curl` on PATH and `HOME` in a temp dir, 83 assertions: noop, updated,
 self-check failure, rolled-back, failed, quarantine and its expiry, `TEST_REF`,
 `FORCE_REF`, a failing and an empty digest, a digest that is not sha256, the GHCR
 preflight (private package, unreachable registry), an empty pin, a config set
@@ -170,5 +174,7 @@ RUN_LIVE=1 tests/hooks.sh          # adds the live case: pull, dispatch, restart
 
 Manual rollback: read `active` and `previous` from `~/.hermes/sandbox-image.state`
 and set `terminal.docker_image` to `previous`, or to `active` when `previous` is
-empty, then restart `hermes-gateway`. Clearing the quarantine means deleting
+empty, then restart `hermes-gateway`. When a revert was refused, `active` is the
+image the gateway boots with and `previous` is the good one, so `previous` is the
+target. Clearing the quarantine means deleting
 `sandbox-image.state`, which also drops the rollback record: note `active` first.

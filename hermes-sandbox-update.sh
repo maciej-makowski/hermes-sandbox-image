@@ -112,32 +112,34 @@ switched=0
 pin_changed=0
 live=0
 attempted_ref=""
+failed_ref=""
 previous=""
 cid=""
 restore_previous() {
-  local current_ref state_active
+  local current_ref active_now state_active
   if [ "$switched" = 1 ] && [ -n "$previous" ] && [ -n "$HERMES" ]; then
     if [ "$pin_changed" = 1 ]; then
       current_ref=$(read_pin || true)
-      if [ "$current_ref" != "$previous" ]; then
-        hm config set terminal.docker_image "$previous" >/dev/null 2>&1 || true
-        sc --user restart "$GATEWAY_UNIT" >/dev/null 2>&1 || true
-        current_ref=$(read_pin || true)
-        if [ "$current_ref" = "$previous" ]; then
-          # Revert landed: the attempted digest failed, so the next run skips it.
-          write_state "$previous" "" "$attempted_ref"
-        else
-          # Revert did not land: record what the pin actually is and do not mark
-          # the digest failed, because it is the active one.
-          write_state "$current_ref" "" ""
-        fi
-      else
-        # The pin is already back at `previous`. Correct a state that still
-        # claims the attempt, and never quarantine a digest that never went live.
+      if [ -n "$current_ref" ] && [ "$current_ref" = "$previous" ]; then
+        # The pin never moved, or an earlier pass already reverted it. Correct a
+        # state that still claims the attempt; never mark a digest failed that
+        # never went live.
         state_active=$(state_field active || true)
         if [ -n "$attempted_ref" ] && [ "$state_active" = "$attempted_ref" ]; then
+          failed_ref="$attempted_ref"
           write_state "$previous" "" "$attempted_ref"
         fi
+      elif hm config set terminal.docker_image "$previous" >/dev/null 2>&1; then
+        # The config command is the proof the revert landed, not a second read.
+        failed_ref="$attempted_ref"
+        write_state "$previous" "" "$attempted_ref"
+        sc --user restart "$GATEWAY_UNIT" >/dev/null 2>&1 || true
+      else
+        # Revert refused: record the pin that is really active and keep the good
+        # image in `previous` so the operator has a rollback target.
+        active_now=$(read_pin || true)
+        if [ -z "$active_now" ]; then active_now="${current_ref:-$attempted_ref}"; fi
+        write_state "$active_now" "$previous" ""
       fi
       pin_changed=0
     fi
@@ -150,8 +152,8 @@ remove_container() {
 status_now() { # status_now result [reason]
   local active extra=""
   active=$(read_pin || true)
-  if [ "$1" = failed ] && [ -n "$attempted_ref" ]; then
-    extra=",\"failed\":\"$attempted_ref\""
+  if [ "$1" = failed ] && [ -n "$failed_ref" ]; then
+    extra=",\"failed\":\"$failed_ref\""
   fi
   if [ -n "${2:-}" ]; then extra="$extra,\"reason\":\"$2\""; fi
   write_status "{\"result\":\"$1\"$extra,\"active\":\"$active\",\"at\":\"$(now)\"}"
