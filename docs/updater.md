@@ -2,7 +2,7 @@
 
 Contract for `hermes-sandbox-update.sh`, its two user units and the hook harness.
 Implements phase 2 of
-`hermes-designs/hermes-sandbox-image-pipeline-design-final.md` (sections 3.7,
+`hermes-designs/ADOPTED/hermes-sandbox-image-pipeline-design-final.md` (sections 3.7,
 3.8, 3.9, 5 and the rollout table).
 
 ## Files
