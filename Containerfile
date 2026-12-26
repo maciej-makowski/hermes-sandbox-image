@@ -16,7 +16,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 RUN python3 -m pip install --no-cache-dir \
-      pytest ruff mypy pymupdf cairosvg
+      pytest ruff mypy pymupdf cairosvg "pyarrow>=27" duckdb
 
 # adb (Android Debug Bridge) for phones and TVs over wireless ADB. Debian 13
 # ships adb 34, whose pairing handshake faults against Android 15+ with

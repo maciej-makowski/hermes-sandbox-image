@@ -47,6 +47,31 @@ case "$pairout" in
 esac
 
 python3 -c "import fitz, cairosvg"
+
+# Parquet support. The version floor is a label-level proxy; the round trip
+# below is the behaviour that matters: write a zstd-compressed file with
+# pyarrow and read it back with duckdb, as a session would.
+paver=$(python3 -c 'import pyarrow; print(pyarrow.__version__)')
+python3 -c 'import pyarrow, sys; sys.exit(0 if int(pyarrow.__version__.split(".")[0]) >= 27 else 1)' \
+  || { echo "pyarrow is below 27.x: $paver"; exit 1; }
+duckver=$(python3 -c 'import duckdb; print(duckdb.__version__)')
+timeout 60 python3 - <<'PY'
+import os, tempfile
+import duckdb, pyarrow as pa, pyarrow.parquet as pq
+
+t = pa.table({"a": [1, 2, 3], "s": ["x", "y", "z"]})
+d = tempfile.mkdtemp()
+p = os.path.join(d, "t.parquet")
+pq.write_table(t, p, compression="zstd")
+codec = pq.ParquetFile(p).metadata.row_group(0).column(0).compression
+assert codec == "ZSTD", f"unexpected codec: {codec}"
+assert pq.read_table(p).to_pydict()["a"] == [1, 2, 3]
+rows = duckdb.sql(f"select count(*), max(a) from read_parquet('{p}')").fetchall()
+assert rows == [(3, 3)], f"duckdb read wrong: {rows}"
+print("parquet-zstd ok", pa.__version__, duckdb.__version__)
+PY
+echo "pyarrow $paver duckdb $duckver"
+
 python3 -c "from PIL import ImageGrab"
 cua-driver --version >/dev/null
 command -v Xvnc >/dev/null

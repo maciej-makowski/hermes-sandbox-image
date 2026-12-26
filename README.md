@@ -16,7 +16,7 @@ cannot pull it, and the updater says so and exits.
   as the dpkg package `adb35` and installed at `/usr/local/bin/adb`. The packaged
   adb 34 is installed only for its runtime libraries and udev rules; its
   `/usr/bin/adb` is diverted to `/usr/bin/adb.distrib`. See `vendor/README.md`.
-- Python packages: pytest, ruff, mypy, pymupdf, cairosvg.
+- Python packages: pytest, ruff, mypy, pymupdf, cairosvg, pyarrow (>= 27), duckdb.
 - A self-check at `/usr/local/bin/sandbox-selfcheck`.
 
 The upstream entrypoint, the `pn` user (uid 1000), and the display stack are unchanged.
