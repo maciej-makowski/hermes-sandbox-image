@@ -15,8 +15,13 @@ RUN apt-get update \
       gh ffmpeg poppler-utils sqlite3 shellcheck age zstd cmake pandoc \
  && rm -rf /var/lib/apt/lists/*
 
+# pyarrow and duckdb read Parquet (zstd-compressed included) straight from a
+# shell session. Without them every session that touches a .parquet file has to
+# pip install from inside the container, and those installs die at the next
+# recreate. pyarrow >= 27 is the floor the host's writers use; duckdb is the SQL
+# reader. The self-check exercises the round trip, not only the version string.
 RUN python3 -m pip install --no-cache-dir \
-      pytest ruff mypy pymupdf cairosvg
+      pytest ruff mypy pymupdf cairosvg "pyarrow>=27" duckdb
 
 # adb (Android Debug Bridge) for phones and TVs over wireless ADB. Debian 13
 # ships adb 34, whose pairing handshake faults against Android 15+ with
