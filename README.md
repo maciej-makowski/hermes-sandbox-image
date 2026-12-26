@@ -17,9 +17,6 @@ cannot pull it, and the updater says so and exits.
   adb 34 is installed only for its runtime libraries and udev rules; its
   `/usr/bin/adb` is diverted to `/usr/bin/adb.distrib`. See `vendor/README.md`.
 - Python packages: pytest, ruff, mypy, pymupdf, cairosvg, pyarrow (>= 27), duckdb.
-  pyarrow and duckdb are the Parquet path: a session reads zstd-compressed `.parquet`
-  files directly instead of pip-installing them into a container that is thrown away
-  at the next recreate. The self-check writes a zstd file and reads it back through both.
 - A self-check at `/usr/local/bin/sandbox-selfcheck`.
 
 The upstream entrypoint, the `pn` user (uid 1000), and the display stack are unchanged.
